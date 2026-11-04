@@ -643,10 +643,53 @@ Item {
             root.tileTargetLeaves(parts[i].zones, parts[i].rect, out);
     }
 
+    // Tight enough that a dragged tile edge (a few pixels even on an ultrawide)
+    // counts as drift; KWin round-trips geometry as doubles, so exact zones match.
     function tileBoxMatchesLeaf(box, leaf) {
         const g = leaf.relativeGeometry;
-        return Math.abs(g.x - box.x) < 0.01 && Math.abs(g.y - box.y) < 0.01
-            && Math.abs(g.width - box.w) < 0.01 && Math.abs(g.height - box.h) < 0.01;
+        return Math.abs(g.x - box.x) < tileEps && Math.abs(g.y - box.y) < tileEps
+            && Math.abs(g.width - box.w) < tileEps && Math.abs(g.height - box.h) < tileEps;
+    }
+
+    function tilePaddingMatches(tile, pad) {
+        if (Math.abs(tile.padding - pad) > tileEps)
+            return false;
+        for (let i = 0; i < tile.tiles.length; i++) {
+            if (!root.tilePaddingMatches(tile.tiles[i], pad))
+                return false;
+        }
+        return true;
+    }
+
+    function tileSetPadding(tile, pad) {
+        tile.padding = pad;
+        for (let i = 0; i < tile.tiles.length; i++)
+            root.tileSetPadding(tile.tiles[i], pad);
+    }
+
+    // Like tileBuild, but for a tree that already has the right shape and only
+    // drifted in geometry (e.g. someone dragged the edge between two tiled
+    // windows). Moving tiles in place keeps their windows attached, where a
+    // rebuild would bounce them through the full-screen root tile. Returns
+    // false when the shape differs and a rebuild is needed.
+    function tileReshape(tile, zones, box) {
+        if (zones.length <= 1)
+            return tile.tiles.length === 0;
+        let parts = root.tileSlice(zones, box, 'x');
+        if (!(parts && parts.length >= 2))
+            parts = root.tileSlice(zones, box, 'y');
+        if (!parts || parts.length < 2)
+            return tile.tiles.length === 0;
+        if (tile.tiles.length !== parts.length)
+            return false;
+        for (let i = 0; i < parts.length; i++)
+            tile.tiles[i].relativeGeometry = Qt.rect(
+                parts[i].rect.x, parts[i].rect.y, parts[i].rect.w, parts[i].rect.h);
+        for (let k = 0; k < parts.length; k++) {
+            if (!root.tileReshape(tile.tiles[k], parts[k].zones, parts[k].rect))
+                return false;
+        }
+        return true;
     }
 
     function tileLeafAt(leaves, cx, cy) {
@@ -729,14 +772,15 @@ Item {
             root.tileBuild(tile.tiles[k], parts[k].zones, parts[k].rect);
     }
 
-    // The scoped-layout key for a specific screen (mirrors layoutKey() but for
-    // an arbitrary output, so each monitor can resolve its own layout).
-    function tileScreenKey(screen) {
+    // The scoped-layout key for a specific screen and desktop (mirrors
+    // layoutKey() for an arbitrary output/desktop, so each tile tree can
+    // resolve its own layout).
+    function tileScreenKey(screen, desktop) {
         const parts = [];
         if (settings.track_layout_per_screen && screen && screen.name)
             parts.push(screen.name);
-        if (settings.track_layout_per_desktop && Workspace.currentDesktop)
-            parts.push(Workspace.currentDesktop.id || Workspace.currentDesktop.name);
+        if (settings.track_layout_per_desktop && desktop)
+            parts.push(desktop.id || desktop.name);
         return parts.join(":");
     }
 
@@ -747,7 +791,7 @@ Item {
     // screen name -> layout id, matching the menu's picker) if any, else the
     // global active layout. Used so the overlay/snap on each monitor matches the
     // tiles synced to it.
-    function layoutIndexForScreen(screen) {
+    function layoutIndexForScreen(screen, desktop) {
         if (screen && screen.name && settings.display_layouts) {
             const assignedId = settings.display_layouts[screen.name];
             if (assignedId) {
@@ -757,66 +801,156 @@ Item {
                 }
             }
         }
+        // Another desktop's tiles: read its scoped choice without seeding it.
+        if (desktop && desktop !== Workspace.currentDesktop && settings.track_layout_per_desktop) {
+            const scoped = root.scopedLayouts[root.tileScreenKey(screen, desktop)];
+            return scoped !== undefined ? scoped : root.currentLayout;
+        }
         return root.activeLayoutIndex();
     }
 
-    function layoutForScreen(screen) {
-        return settings.layouts ? settings.layouts[root.layoutIndexForScreen(screen)] : undefined;
+    function layoutForScreen(screen, desktop) {
+        return settings.layouts ? settings.layouts[root.layoutIndexForScreen(screen, desktop)] : undefined;
+    }
+
+    // KWin (6.3+) keeps a separate custom-tile tree per screen *and* virtual
+    // desktop, and only the current desktop's tree is reachable through the
+    // old tilingForScreen() API. Every tree must carry our layout, or Shift+drag
+    // on any other desktop (including ones we create for dynamic workspaces and
+    // macsimize, which start with KWin's default 25/50/25 split) snaps into
+    // zones FanzyZones doesn't know about.
+    function rootTilesForScreen(screen) {
+        const out = [];
+        if (Workspace.rootTile && Workspace.desktops) {
+            const desktops = Workspace.desktops;
+            for (let d = 0; d < desktops.length; d++) {
+                const tile = Workspace.rootTile(screen, desktops[d]);
+                if (tile)
+                    out.push({ "tile": tile, "desktop": desktops[d] });
+            }
+            return out;
+        }
+        const tm = Workspace.tilingForScreen(screen);
+        if (tm && tm.rootTile)
+            out.push({ "tile": tm.rootTile, "desktop": Workspace.currentDesktop });
+        return out;
+    }
+
+    // Root tiles whose edits we listen for. KWin edits a tree when the shared
+    // edge between tiled windows is dragged or the Meta+T editor is used;
+    // FanzyZones' layout is the single source of truth, so those edits are
+    // reverted (see tileDriftTimer).
+    property var watchedRootTiles: []
+    property bool syncingTiles: false
+
+    function watchRootTile(tile) {
+        if (root.watchedRootTiles.indexOf(tile) !== -1)
+            return;
+        const onEdit = function() {
+            if (root && !root.syncingTiles)
+                tileDriftTimer.restart();
+        };
+        if (tile.layoutModified)
+            tile.layoutModified.connect(onEdit);
+        if (tile.paddingChanged)
+            tile.paddingChanged.connect(onEdit);
+    }
+
+    // Wait for the edit to finish: reverting mid-drag would fight the pointer.
+    Timer {
+        id: tileDriftTimer
+        interval: 250
+        repeat: false
+        onTriggered: {
+            const active = Workspace.activeWindow;
+            if (active && (active.move || active.resize)) {
+                restart();
+                return;
+            }
+            root.log("KWin tiles were edited outside FanzyZones; restoring layout");
+            root.syncKwinTiles();
+        }
     }
 
     // Push each screen's layout into KWin's custom tiles so that KWin's native
-    // Shift+drag tiling snaps into our zones. Every connected monitor is tiled,
-    // and with per-screen tracking each one gets its own layout.
+    // Shift+drag tiling snaps into our zones. Every connected monitor and every
+    // virtual desktop is tiled, and with per-screen tracking each monitor gets
+    // its own layout.
     function syncKwinTiles() {
         if (settings.nested_enabled)
             return;
         const screens = root.tileScreens();
+        const watched = [];
+        root.syncingTiles = true;
         for (let s = 0; s < screens.length; s++) {
+            let tiles = [];
             try {
-                root.syncTilesForScreen(screens[s]);
+                tiles = root.rootTilesForScreen(screens[s]);
             } catch (error) {
-                root.log("syncKwinTiles failed for screen " + s + ": " + error);
+                root.log("could not list tiles for screen " + s + ": " + error);
+            }
+            for (let t = 0; t < tiles.length; t++) {
+                try {
+                    root.syncRootTile(screens[s], tiles[t].desktop, tiles[t].tile);
+                } catch (error) {
+                    root.log("syncKwinTiles failed for screen " + s + ": " + error);
+                }
+                root.watchRootTile(tiles[t].tile);
+                watched.push(tiles[t].tile);
             }
         }
+        root.syncingTiles = false;
+        // Only live trees: trees of removed desktops are deleted by KWin.
+        root.watchedRootTiles = watched;
     }
 
-    function syncTilesForScreen(screen) {
-        const layout = root.layoutForScreen(screen);
+    function syncRootTile(screen, desktop, rootTile) {
+        const layout = root.layoutForScreen(screen, desktop);
         if (!layout || !layout.zones || layout.zones.length === 0)
             return;
-        const tm = Workspace.tilingForScreen(screen);
-        if (!tm || !tm.rootTile)
-            return;
-        const rootTile = tm.rootTile;
+        const pad = root.tilePadding();
 
         const target = [];
         root.tileTargetLeaves(layout.zones, { "x": 0, "y": 0, "w": 1, "h": 1 }, target);
-        const leaves = [];
-        root.tileLeaves(rootTile, leaves);
 
         // Tearing tiles down re-homes their windows into the root tile (full
         // screen), so a rebuild must only happen when the tree actually
         // changed. This runs on every screensChanged — which fires on every
         // display sleep/wake — so the match check is what keeps snapped
         // windows from exploding to full screen on lock or idle.
-        let matches = leaves.length === target.length;
-        for (let i = 0; matches && i < target.length; i++) {
+        if (!root.rootTileMatches(rootTile, target)) {
+            // Same shape, drifted edges: move the tiles back in place.
+            if (!(root.tileReshape(rootTile, layout.zones, { "x": 0, "y": 0, "w": 1, "h": 1 })
+                    && root.rootTileMatches(rootTile, target)))
+                root.rebuildRootTile(rootTile, layout.zones);
+        }
+        if (!root.tilePaddingMatches(rootTile, pad))
+            root.tileSetPadding(rootTile, pad);
+        root.healOrphanedTileWindows(rootTile);
+    }
+
+    function rootTileMatches(rootTile, target) {
+        const leaves = [];
+        root.tileLeaves(rootTile, leaves);
+        if (leaves.length !== target.length)
+            return false;
+        for (let i = 0; i < target.length; i++) {
             let found = false;
             for (let j = 0; j < leaves.length && !found; j++)
                 found = root.tileBoxMatchesLeaf(target[i], leaves[j]);
-            matches = found;
+            if (!found)
+                return false;
         }
-        if (matches) {
-            root.healOrphanedTileWindows(rootTile);
-            return;
-        }
+        return true;
+    }
 
+    function rebuildRootTile(rootTile, zones) {
         const tiledWindows = [];
         root.tileCollectWindows(rootTile, tiledWindows);
 
         root.clearTile(rootTile);
         rootTile.padding = root.tilePadding();
-        root.tileBuild(rootTile, layout.zones, { "x": 0, "y": 0, "w": 1, "h": 1 });
+        root.tileBuild(rootTile, zones, { "x": 0, "y": 0, "w": 1, "h": 1 });
 
         // Re-home the windows the teardown displaced: deliberately tiled
         // windows go into the new leaf covering their old spot; windows that
@@ -982,6 +1116,7 @@ Item {
             root.syncKwinTiles();
         } else if (action.action === "setLayout") {
             root.setActiveLayout(action.layout || 0);
+            root.syncKwinTiles();
         } else if (action.action === "applyLayout") {
             // Daemon-driven layout switch: it already persisted the choice, so
             // unlike switchLayout() this must not write back.
@@ -1451,6 +1586,14 @@ Item {
                 if (!root)
                     return;
                 root.pruneEmptyDesktops(oldDesktop);
+                // Per-desktop layout tracking can resolve a different layout here.
+                root.syncKwinTiles();
+            });
+        // New desktops get KWin's default tiles, not ours.
+        if (Workspace.desktopsChanged)
+            Workspace.desktopsChanged.connect(function() {
+                if (root)
+                    root.syncKwinTiles();
             });
         root.ensureTrailingEmptyDesktop(null);
         log("loaded with " + settings.layouts.length + " layouts");
