@@ -453,6 +453,13 @@ Item {
     property var pendingMacsimize: []
 
     Timer {
+        id: desktopPruneTimer
+        interval: 200
+        repeat: false
+        onTriggered: root.pruneEmptyDesktops()
+    }
+
+    Timer {
         id: macsimizeSettleTimer
         interval: 150
         repeat: false
@@ -1315,6 +1322,7 @@ Item {
                 if (!root)
                     return;
                 root.ensureTrailingEmptyDesktop(client);
+                root.scheduleDesktopPrune();
             });
         }
         if (client.closed) {
@@ -1324,6 +1332,7 @@ Item {
                 root.restoreMacsimizedWindow(client);
                 delete root.connectedWindows[root.windowId(client)];
                 delete root.savedWindows[root.windowId(client)];
+                root.scheduleDesktopPrune();
             });
         }
     }
@@ -1360,21 +1369,52 @@ Item {
             Workspace.createDesktop(Workspace.desktops.length, "Desktop " + (Workspace.desktops.length + 1));
     }
 
-    function pruneEmptyDesktops(oldDesktop) {
+    // Enforce "exactly one blank desktop, at the end". The trailing run of
+    // empty desktops collapses to one — the current desktop if you're standing
+    // in that run (so we never yank the view), otherwise the last. Empty
+    // desktops elsewhere are removed too unless keep_empty_middle_desktops,
+    // except the current one (it goes once you leave) and the first.
+    function pruneEmptyDesktops() {
         if (settings.nested_enabled)
             return;
-        if (!settings.dynamic_workspaces || !Workspace.desktops || Workspace.desktops.length <= 2)
+        if (!settings.dynamic_workspaces || !Workspace.desktops || Workspace.desktops.length === 0)
             return;
-        const currentIndex = root.desktopIndex(Workspace.currentDesktop);
-        for (let i = Workspace.desktops.length - 2; i > currentIndex && i > 0; i--) {
-            const desktop = Workspace.desktops[i];
-            if (!root.desktopHasWindows(desktop)) {
-                Workspace.removeDesktop(desktop);
-            } else if (settings.keep_empty_middle_desktops) {
-                break;
+        const desktops = Workspace.desktops.slice(0);
+        const current = Workspace.currentDesktop;
+        let runStart = desktops.length;
+        while (runStart > 0 && !root.desktopHasWindows(desktops[runStart - 1]))
+            runStart--;
+        const remove = [];
+        if (runStart < desktops.length) {
+            const run = desktops.slice(runStart);
+            const keep = run.indexOf(current) !== -1 ? current : run[run.length - 1];
+            for (let i = 0; i < run.length; i++) {
+                if (run[i] !== keep)
+                    remove.push(run[i]);
             }
         }
+        if (!settings.keep_empty_middle_desktops) {
+            for (let i = 1; i < runStart; i++) {
+                const desktop = desktops[i];
+                if (desktop !== current && !root.desktopHasWindows(desktop))
+                    remove.push(desktop);
+            }
+        }
+        for (let i = 0; i < remove.length; i++) {
+            // Desktops held for a macsimized window are cleaned up by
+            // restoreMacsimizedWindow; don't pull them out from under it.
+            if (root.managedDesktopIndex(remove[i]) >= 0)
+                continue;
+            Workspace.removeDesktop(remove[i]);
+        }
         root.ensureTrailingEmptyDesktop(null);
+    }
+
+    // Window closes, desktop moves and desktop switches arrive mid-transition
+    // (e.g. macsimize creates a desktop, then moves the window onto it), so
+    // tidy once things settle instead of inside the signal handler.
+    function scheduleDesktopPrune() {
+        desktopPruneTimer.restart();
     }
 
     function managedDesktopIndex(desktop) {
@@ -1569,6 +1609,11 @@ Item {
                     return;
                 root.handleNewWindow(client, true);
             });
+        if (Workspace.windowRemoved)
+            Workspace.windowRemoved.connect(function() {
+                if (root)
+                    root.scheduleDesktopPrune();
+            });
         // Rebuild tiles when the screen layout changes (monitor hotplug, scale
         // or resolution change) so newly-present outputs get our zones.
         if (Workspace.screensChanged)
@@ -1585,7 +1630,7 @@ Item {
             Workspace.currentDesktopChanged.connect(function(oldDesktop) {
                 if (!root)
                     return;
-                root.pruneEmptyDesktops(oldDesktop);
+                root.scheduleDesktopPrune();
                 // Per-desktop layout tracking can resolve a different layout here.
                 root.syncKwinTiles();
             });
@@ -1596,6 +1641,7 @@ Item {
                     root.syncKwinTiles();
             });
         root.ensureTrailingEmptyDesktop(null);
+        root.scheduleDesktopPrune();
         log("loaded with " + settings.layouts.length + " layouts");
     }
 
