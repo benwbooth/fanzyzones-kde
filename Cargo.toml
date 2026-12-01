@@ -21,3 +21,12 @@ zbus = { version = "5.16.0", features = ["tokio"] }
 
 [dev-dependencies]
 tempfile = "3.23"
+
+# Optimized for everyday use (devloop runs the app from this build): -O3,
+# no debug info, assertions or overflow checks; incremental.
+[profile.dev]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = true
