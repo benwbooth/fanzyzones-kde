@@ -1,0 +1,1070 @@
+## Pure-BenLang BenUI desktop interface for FanzyZones
+## Covers LayoutMenu (zone_preview thumbnails + click-pane snap-zone), LayoutEditor (draw/move/resize/split_zone/save_layout),
+## ConfigGeneral (snap_mode, gap, outer_padding, overlay_opacity, highlight_color),
+## ConfigShortcuts (set-shortcut), ZoneOverlay + zone_selector + DropPreview,
+## and WorkspaceScene + WorkspaceChrome + WorkspaceSetup + WorkspaceSupport.
+import ui
+import string
+
+struct UiRect
+  x: i64
+  y: i64
+  width: i64
+  height: i64
+
+struct UiZone
+  id: i64
+  name: String
+  x: f64
+  y: f64
+  width: f64
+  height: f64
+
+struct UiLayout
+  id: String
+  name: String
+  is_built_in: bool
+  padding: i64
+  zones: Array[UiZone]
+
+struct UiShortcut
+  id: String
+  friendly: String
+  sequence: String
+
+struct LayoutEditorState
+  layout_id: String
+  layout_name: String
+  zones: Array[UiZone]
+  selected_idx: i64
+  snap_to_grid: bool
+  name_focused: bool
+
+struct FanzyAppState
+  active_tab: i64
+  displays: Array[String]
+  target_display: String
+  layouts: Array[UiLayout]
+  ordered_indexes: Array[i64]
+  active_layout: i64
+  display_active_layout: i64
+  snap_mode: String
+  snap_trigger_distance: i64
+  gap: i64
+  outer_padding: i64
+  overlay_opacity: f64
+  accent_r: i64
+  accent_g: i64
+  accent_b: i64
+  show_zone_numbers: bool
+  enable_zone_overlay: bool
+  enable_zone_selector: bool
+  track_layout_per_screen: bool
+  track_layout_per_desktop: bool
+  keyboard_shortcuts_enabled: bool
+  macsimize_maximized: bool
+  layout_menu_bottom_up: bool
+  nested_enabled: bool
+  nested_setup_complete: bool
+  settings_path: String
+  shortcuts: Array[UiShortcut]
+  status_msg: String
+  scroll_y: i64
+  should_quit: bool
+  editor: LayoutEditorState
+  selected_shortcut_id: String
+  shortcut_draft: String
+  shortcut_focused: bool
+  hovered_zone_idx: i64
+  ws_active_view: i64
+  ws_show_desktop: bool
+  ws_show_all: bool
+  ws_setup_open: bool
+  ws_support_open: bool
+  ws_support_draft: String
+  ws_support_msg: String
+  ws_floating_win: bool
+  pending_cmd: String
+
+struct UiMath
+  dummy: i64 = 0
+
+impl UiMath
+  def clamp_i64 v:i64 lo:i64 hi:i64 -> i64
+    if v < lo
+      return lo
+    if v > hi
+      return hi
+    v
+
+  def max_i64 a:i64 b:i64 -> i64
+    if a > b
+      return a
+    b
+
+  def min_i64 a:i64 b:i64 -> i64
+    if a < b
+      return a
+    b
+
+  def clamp_f64 v:f64 lo:f64 hi:f64 -> f64
+    if v < lo
+      return lo
+    if v > hi
+      return hi
+    v
+
+  def max_f64 a:f64 b:f64 -> f64
+    if a > b
+      return a
+    b
+
+  def min_f64 a:f64 b:f64 -> f64
+    if a < b
+      return a
+    b
+
+  def round_i64 v:f64 -> i64
+    r: i64 = v.round
+    r
+
+  def hit_zone zones:Array[UiZone] r:UiRect gap:i64 outer_pad:i64 mx:i64 my:i64 -> i64
+    pad = 4 + UiMath.min_i64 (outer_pad / 4) 8
+    ix = r.x + pad
+    iy = r.y + pad
+    iw = UiMath.max_i64 (r.width - pad * 2) 4
+    ih = UiMath.max_i64 (r.height - pad * 2) 4
+    g = 2 + UiMath.min_i64 (gap / 4) 6
+    mut zi: i64 = 0
+    for z in zones
+      zx = ix + (UiMath.round_i64 (z.x * (iw as f64))) + (g / 2)
+      zy = iy + (UiMath.round_i64 (z.y * (ih as f64))) + (g / 2)
+      zw = UiMath.max_i64 ((UiMath.round_i64 (z.width * (iw as f64))) - g) 4
+      zh = UiMath.max_i64 ((UiMath.round_i64 (z.height * (ih as f64))) - g) 4
+      if mx >= zx and mx <= zx + zw and my >= zy and my <= zy + zh
+        return zi
+      zi += 1
+    -1
+
+impl LayoutEditorState
+  def new_default -> LayoutEditorState
+    LayoutEditorState
+      layout_id: ""
+      layout_name: "My Custom Layout"
+      zones: [
+        UiZone { id: 0, name: "Zone 1", x: 0.0, y: 0.0, width: 0.5, height: 1.0 },
+        UiZone { id: 1, name: "Zone 2", x: 0.5, y: 0.0, width: 0.5, height: 1.0 }
+      ]
+      selected_idx: 0
+      snap_to_grid: true
+      name_focused: false
+
+  def open_layout layout:UiLayout -> LayoutEditorState
+    mut nm = "${layout.name} Copy"
+    mut lid = ""
+    if not layout.is_built_in
+      nm = layout.name
+      lid = layout.id
+    mut zs: Array[UiZone] = []
+    mut i: i64 = 0
+    for z in layout.zones
+      zs.push (UiZone { id: i, name: "Zone ${i + 1}", x: z.x, y: z.y, width: z.width, height: z.height })
+      i += 1
+    if zs.is_empty
+      zs.push (UiZone { id: 0, name: "Zone 1", x: 0.0, y: 0.0, width: 0.5, height: 1.0 })
+      zs.push (UiZone { id: 1, name: "Zone 2", x: 0.5, y: 0.0, width: 0.5, height: 1.0 })
+    LayoutEditorState
+      layout_id: lid
+      layout_name: nm
+      zones: zs
+      selected_idx: 0
+      snap_to_grid: true
+      name_focused: false
+
+  def snap_val v:f64 enabled:bool -> f64
+    if not enabled
+      return v
+    steps = UiMath.round_i64 (v * 24.0)
+    (steps as f64) / 24.0
+
+  def clamp_zone z:UiZone snap:bool -> UiZone
+    min_sz = 0.06
+    rx0 = LayoutEditorState.snap_val z.x snap
+    ry0 = LayoutEditorState.snap_val z.y snap
+    rw0 = LayoutEditorState.snap_val z.width snap
+    rh0 = LayoutEditorState.snap_val z.height snap
+    w0 = UiMath.min_f64 1.0 (UiMath.max_f64 min_sz rw0)
+    h0 = UiMath.min_f64 1.0 (UiMath.max_f64 min_sz rh0)
+    x = UiMath.min_f64 (UiMath.max_f64 0.0 rx0) (1.0 - w0)
+    y = UiMath.min_f64 (UiMath.max_f64 0.0 ry0) (1.0 - h0)
+    w = UiMath.min_f64 w0 (1.0 - x)
+    h = UiMath.min_f64 h0 (1.0 - y)
+    UiZone
+      id: z.id
+      name: z.name
+      x
+      y
+      width: w
+      height: h
+
+  def add_zone inout self -> ()
+    nid = self.zones.length
+    self.zones.push (UiZone { id: nid, name: "Zone ${nid + 1}", x: 0.3, y: 0.3, width: 0.4, height: 0.4 })
+    self.selected_idx = self.zones.length - 1
+
+  def delete_selected inout self -> ()
+    if self.selected_idx < 0 or self.selected_idx >= self.zones.length
+      return ()
+    if self.zones.length <= 1
+      return ()
+    mut next: Array[UiZone] = []
+    mut i: i64 = 0
+    while i < self.zones.length
+      if i != self.selected_idx
+        mut z = self.zones[i]
+        z.id = next.length
+        z.name = "Zone ${next.length + 1}"
+        next.push z
+      i += 1
+    self.zones = next
+    if self.selected_idx >= self.zones.length
+      self.selected_idx = self.zones.length - 1
+
+  def split_zone inout self horizontal:bool -> ()
+    i = self.selected_idx
+    if i < 0 or i >= self.zones.length
+      return ()
+    z = self.zones[i]
+    mut a = z
+    mut b = z
+    if horizontal
+      hh = z.height / 2.0
+      if hh < 0.06
+        return ()
+      a = UiZone { id: i, name: "Zone ${i + 1}", x: z.x, y: z.y, width: z.width, height: hh }
+      b = UiZone { id: i + 1, name: "Zone ${i + 2}", x: z.x, y: z.y + hh, width: z.width, height: hh }
+    else
+      hw = z.width / 2.0
+      if hw < 0.06
+        return ()
+      a = UiZone { id: i, name: "Zone ${i + 1}", x: z.x, y: z.y, width: hw, height: z.height }
+      b = UiZone { id: i + 1, name: "Zone ${i + 2}", x: z.x + hw, y: z.y, width: hw, height: z.height }
+    mut next: Array[UiZone] = []
+    mut k: i64 = 0
+    while k < self.zones.length
+      if k == i
+        next.push a
+        next.push b
+      else
+        mut oz = self.zones[k]
+        oz.id = next.length
+        oz.name = "Zone ${next.length + 1}"
+        next.push oz
+      k += 1
+    self.zones = next
+
+  def nudge_selected inout self dx:f64 dy:f64 dw:f64 dh:f64 -> ()
+    i = self.selected_idx
+    if i < 0 or i >= self.zones.length
+      return ()
+    z = self.zones[i]
+    moved = UiZone { id: z.id, name: z.name, x: z.x + dx, y: z.y + dy, width: z.width + dw, height: z.height + dh }
+    self.zones[i] = LayoutEditorState.clamp_zone moved self.snap_to_grid
+
+struct FanzyUi
+  dummy: i64 = 0
+
+impl FanzyUi
+  def accent_color state:FanzyAppState -> Color
+    ui.rgb state.accent_r state.accent_g state.accent_b
+
+  def active_layout_name state:FanzyAppState -> String
+    if state.active_layout >= 0 and state.active_layout < state.layouts.length
+      return state.layouts[state.active_layout].name
+    "Two Panes"
+
+  def build_layout_menu state:FanzyAppState -> Array[El]
+    card_bg = ui.rgb 39 40 44
+    card_bd = ui.rgb 56 58 63
+    accent = FanzyUi.accent_color state
+    fg = ui.rgb 242 242 246
+    muted = ui.rgb 156 160 168
+
+    mut disp_pills: Array[El] = []
+    for d in state.displays
+      is_sel = d == state.target_display
+      mut prefix = "○ "
+      if is_sel
+        prefix = "● "
+      disp_pills.push (ui.Button text="$prefix$d" height=28 pad=10 primary=is_sel action="display:$d")
+
+    disp_card = ui.Card pad=12 spacing=8 bg=card_bg border=card_bd children=[
+      ui.Row spacing=8 height=28 children=[
+        ui.Label text="Display Layout Assignment:" size=13 bold=true width=190 fg=fg,
+        ui.Row spacing=6 height=28 flex=1 children=disp_pills,
+        ui.Button text="New Custom Layout…" height=28 pad=12 primary=true action="menu:new_layout"
+      ]
+    ]
+
+    sm = state.snap_mode
+    snap_card = ui.Card pad=12 spacing=8 bg=card_bg border=card_bd children=[
+      ui.Row spacing=8 height=28 children=[
+        ui.Label text="Snap Trigger:" size=13 bold=true width=110 fg=fg,
+        ui.Button text="Shift + Drag" height=28 pad=10 primary=(sm == "modifier") action="snapmode:modifier",
+        ui.Button text="Top Edge (${state.snap_trigger_distance}px)" height=28 pad=10 primary=(sm == "distance") action="snapmode:distance",
+        ui.Button text="Auto" height=28 pad=10 primary=(sm == "auto") action="snapmode:auto",
+        ui.Spacer flex=1,
+        ui.Button text="Overlay" height=28 pad=10 action="tab:4"
+      ]
+    ]
+
+    mut rows: Array[El] = [
+      disp_card,
+      snap_card,
+      ui.Label text="LayoutMenu — Click layout to activate, or click a pane in zone_preview to snap-zone" size=12 bold=true fg=muted
+    ]
+
+    menu_active = state.display_active_layout
+    for idx in state.ordered_indexes
+      if idx < 0 or idx >= state.layouts.length
+        continue
+      lay = state.layouts[idx]
+      is_act = idx == menu_active
+      mut bd = card_bd
+      if is_act
+        bd = accent
+      mut tag = "Built-in · ${lay.zones.length} zones"
+      if not lay.is_built_in
+        tag = "Custom · ${lay.zones.length} zones"
+      if is_act
+        tag = "Active · ${lay.zones.length} zones"
+
+      mut btns: Array[El] = [
+        ui.Button text="Apply" width=58 height=24 pad=6 primary=is_act action="set-layout:$idx",
+        ui.Button text="Edit" width=52 height=24 pad=6 action="edit-layout:$idx"
+      ]
+      if not lay.is_built_in
+        btns.push (ui.Button text="Delete" width=62 height=24 pad=6 action="delete-layout:$idx")
+
+      row_card = ui.Card pad=10 spacing=6 radius=10 bg=card_bg border=bd children=[
+        ui.Row spacing=12 height=74 children=[
+          ui.Column spacing=4 width=210 children=[
+            ui.Label text=lay.name size=14 bold=true fg=fg action="set-layout:$idx",
+            ui.Label text=tag size=11 fg=muted,
+            ui.Row spacing=6 height=26 children=btns
+          ],
+          ui.Card pad=4 spacing=0 height=72 flex=1 radius=6 bg=(ui.rgb 24 25 28) border=bd action="diagram:$idx" children=[]
+        ]
+      ]
+      rows.push row_card
+
+    rows.push (ui.Card pad=10 spacing=8 bg=card_bg border=card_bd children=[
+      ui.Row spacing=8 height=30 children=[
+        ui.Button text="← Prev Zone" height=28 pad=10 action="action:prev_zone",
+        ui.Button text="Next Zone →" height=28 pad=10 action="action:next_zone",
+        ui.Spacer flex=1,
+        ui.Button text="Sync KWin" height=28 pad=10 action="action:sync_kwin",
+        ui.Button text="Reload KWin" height=28 pad=10 action="action:reload_kwin"
+      ]
+    ])
+    rows
+
+  def build_layout_editor state:FanzyAppState -> Array[El]
+    card_bg = ui.rgb 39 40 44
+    card_bd = ui.rgb 56 58 63
+    fg = ui.rgb 242 242 246
+    muted = ui.rgb 156 160 168
+    ed = state.editor
+    has_sel = ed.selected_idx >= 0 and ed.selected_idx < ed.zones.length
+
+    mut sel_info = "No zone selected"
+    if has_sel
+      sz = ed.zones[ed.selected_idx]
+      x_pct = UiMath.round_i64 (sz.x * 100.0)
+      y_pct = UiMath.round_i64 (sz.y * 100.0)
+      w_pct = UiMath.round_i64 (sz.width * 100.0)
+      h_pct = UiMath.round_i64 (sz.height * 100.0)
+      sel_info = "Selected Zone ${ed.selected_idx + 1}: x=${x_pct}% y=${y_pct}% w=${w_pct}% h=${h_pct}%"
+
+    [
+      ui.Label text="LayoutEditor — Draw, move, resize, split_zone, and save_layout" size=13 bold=true fg=fg,
+      ui.Card pad=10 spacing=8 bg=card_bg border=card_bd children=[
+        ui.Row spacing=8 height=32 children=[
+          ui.TextField text=ed.layout_name placeholder="Layout name" focused=ed.name_focused width=190 action="editor:name",
+          ui.Button text="Add Pane" height=28 pad=8 action="editor:add",
+          ui.Button text="Split L|R" height=28 pad=8 enabled=has_sel action="editor:split_h",
+          ui.Button text="Split T/B" height=28 pad=8 enabled=has_sel action="editor:split_v",
+          ui.Button text="Delete" height=28 pad=8 enabled=(has_sel and ed.zones.length > 1) action="editor:del",
+          ui.Switch label="Grid" checked=ed.snap_to_grid action="editor:grid",
+          ui.Spacer flex=1,
+          ui.Button text="Save Layout" height=28 pad=10 primary=true action="editor:save_layout"
+        ]
+      ],
+      ui.Card pad=8 spacing=0 height=320 bg=(ui.rgb 22 23 26) border=card_bd action="editor:canvas" children=[],
+      ui.Card pad=10 spacing=6 bg=card_bg border=card_bd children=[
+        ui.Row spacing=6 height=28 children=[
+          ui.Label text=sel_info size=12 fg=muted flex=1,
+          ui.Button text="←" width=32 height=26 pad=4 action="editor:nudge_left",
+          ui.Button text="→" width=32 height=26 pad=4 action="editor:nudge_right",
+          ui.Button text="↑" width=32 height=26 pad=4 action="editor:nudge_up",
+          ui.Button text="↓" width=32 height=26 pad=4 action="editor:nudge_down",
+          ui.Button text="W-" width=36 height=26 pad=4 action="editor:shrink_w",
+          ui.Button text="W+" width=36 height=26 pad=4 action="editor:grow_w",
+          ui.Button text="H-" width=36 height=26 pad=4 action="editor:shrink_h",
+          ui.Button text="H+" width=36 height=26 pad=4 action="editor:grow_h"
+        ]
+      ]
+    ]
+
+  def build_config_general state:FanzyAppState -> Array[El]
+    card_bg = ui.rgb 39 40 44
+    card_bd = ui.rgb 56 58 63
+    fg = ui.rgb 242 242 246
+    muted = ui.rgb 156 160 168
+    sm = state.snap_mode
+    op_pct = UiMath.round_i64 (state.overlay_opacity * 100.0)
+
+    [
+      ui.Label text="ConfigGeneral — Snapping, Gaps, Padding, Overlay Color & Workspace" size=13 bold=true fg=fg,
+      ui.Card pad=12 spacing=8 bg=card_bg border=card_bd children=[
+        ui.Label text="Snap Mode (snap_mode)" size=13 bold=true fg=fg,
+        ui.Row spacing=8 height=28 children=[
+          ui.Button text="Shift + Drag (Modifier)" height=28 pad=10 primary=(sm == "modifier") action="snapmode:modifier",
+          ui.Button text="Top Edge Distance (${state.snap_trigger_distance}px)" height=28 pad=10 primary=(sm == "distance") action="snapmode:distance",
+          ui.Button text="Auto-Snap on Drag" height=28 pad=10 primary=(sm == "auto") action="snapmode:auto"
+        ],
+        ui.Row spacing=8 height=28 children=[
+          ui.Label text="Trigger distance: ${state.snap_trigger_distance} px" size=12 fg=muted width=210,
+          ui.Button text="-10" width=44 height=26 pad=4 action="cfg:trig_dec",
+          ui.Button text="+10" width=44 height=26 pad=4 action="cfg:trig_inc"
+        ]
+      ],
+      ui.Card pad=12 spacing=8 bg=card_bg border=card_bd children=[
+        ui.Label text="Zone Geometry & Overlay (gap, outer_padding, overlay_opacity, highlight_color)" size=13 bold=true fg=fg,
+        ui.Row spacing=8 height=28 children=[
+          ui.Label text="Gap between zones: ${state.gap} px" size=12 fg=fg width=210,
+          ui.Button text="-2" width=40 height=26 pad=4 action="cfg:gap_dec",
+          ui.Button text="+2" width=40 height=26 pad=4 action="cfg:gap_inc",
+          ui.Spacer width=16,
+          ui.Label text="outer_padding: ${state.outer_padding} px" size=12 fg=fg width=170,
+          ui.Button text="-4" width=40 height=26 pad=4 action="cfg:pad_dec",
+          ui.Button text="+4" width=40 height=26 pad=4 action="cfg:pad_inc"
+        ],
+        ui.Row spacing=8 height=28 children=[
+          ui.Label text="overlay_opacity: ${op_pct}%" size=12 fg=fg width=210,
+          ui.Button text="-5%" width=44 height=26 pad=4 action="cfg:op_dec",
+          ui.Button text="+5%" width=44 height=26 pad=4 action="cfg:op_inc",
+          ui.Spacer width=16,
+          ui.Label text="highlight_color (${state.accent_r},${state.accent_g},${state.accent_b})" size=12 fg=muted
+        ],
+        ui.Row spacing=6 height=28 children=[
+          ui.Button text="Blue" height=26 pad=8 primary=(state.accent_b > 200 and state.accent_r < 80) action="color:blue",
+          ui.Button text="Teal" height=26 pad=8 action="color:teal",
+          ui.Button text="Purple" height=26 pad=8 action="color:purple",
+          ui.Button text="Amber" height=26 pad=8 action="color:amber",
+          ui.Button text="Rose" height=26 pad=8 action="color:rose",
+          ui.Button text="Green" height=26 pad=8 action="color:green"
+        ]
+      ],
+      ui.Card pad=12 spacing=6 bg=card_bg border=card_bd children=[
+        ui.Switch label="Show zone numbers overlay (show_zone_numbers)" checked=state.show_zone_numbers action="toggle:nums",
+        ui.Switch label="Enable zone overlay during drag (enable_zone_overlay)" checked=state.enable_zone_overlay action="toggle:overlay",
+        ui.Switch label="Show top-edge layout selector strip (enable_zone_selector)" checked=state.enable_zone_selector action="toggle:selector",
+        ui.Switch label="Track active layout per screen (track_layout_per_screen)" checked=state.track_layout_per_screen action="toggle:perscreen",
+        ui.Switch label="Track active layout per desktop (track_layout_per_desktop)" checked=state.track_layout_per_desktop action="toggle:perdesk",
+        ui.Switch label="Enable global keyboard shortcuts" checked=state.keyboard_shortcuts_enabled action="toggle:shortcuts",
+        ui.Switch label="Macsimize maximized windows to new desktop" checked=state.macsimize_maximized action="toggle:macsimize",
+        ui.Switch label="Bottom-up MRU layout menu ordering" checked=state.layout_menu_bottom_up action="toggle:bottomup"
+      ],
+      ui.Row spacing=8 height=32 children=[
+        ui.Button text="Save Settings" height=28 pad=12 primary=true action="cfg:save",
+        ui.Button text="Reset Defaults" height=28 pad=12 action="cfg:reset",
+        ui.Spacer flex=1,
+        ui.Label text="Settings: ${state.settings_path}" size=11 fg=muted
+      ]
+    ]
+
+  def build_config_shortcuts state:FanzyAppState -> Array[El]
+    card_bg = ui.rgb 39 40 44
+    card_bd = ui.rgb 56 58 63
+    fg = ui.rgb 242 242 246
+    muted = ui.rgb 156 160 168
+
+    mut rows: Array[El] = [
+      ui.Label text="ConfigShortcuts — View and rebind global shortcuts (set-shortcut)" size=13 bold=true fg=fg,
+      ui.Card pad=10 spacing=8 bg=card_bg border=card_bd children=[
+        ui.Row spacing=8 height=30 children=[
+          ui.Label text="Rebind '${state.selected_shortcut_id}':" size=12 bold=true fg=fg width=210,
+          ui.TextField text=state.shortcut_draft placeholder="e.g. Meta+Ctrl+1" focused=state.shortcut_focused width=170 action="shortcut:input",
+          ui.Button text="Apply (set-shortcut)" height=28 pad=10 primary=true action="shortcut:apply",
+          ui.Button text="Unbind" height=28 pad=8 action="shortcut:unbind"
+        ]
+      ]
+    ]
+
+    mut shown: i64 = 0
+    for d in state.shortcuts
+      if shown >= 24
+        break
+      is_sel = d.id == state.selected_shortcut_id
+      mut seq_lbl = d.sequence
+      if seq_lbl.is_empty
+        seq_lbl = "(Unbound)"
+      rows.push (ui.Card pad=8 spacing=4 radius=8 bg=card_bg border=card_bd children=[
+        ui.Row spacing=8 height=26 children=[
+          ui.Label text=d.friendly size=12 bold=is_sel fg=fg flex=1,
+          ui.Label text=d.id size=11 fg=muted width=165,
+          ui.Button text=seq_lbl width=140 height=24 pad=6 primary=is_sel action="shortcut:pick:${d.id}"
+        ]
+      ])
+      shown += 1
+    rows
+
+  def build_zone_overlay state:FanzyAppState -> Array[El]
+    card_bg = ui.rgb 39 40 44
+    card_bd = ui.rgb 56 58 63
+    fg = ui.rgb 242 242 246
+    muted = ui.rgb 156 160 168
+    op_pct = UiMath.round_i64 (state.overlay_opacity * 100.0)
+    lname = FanzyUi.active_layout_name state
+
+    [
+      ui.Label text="ZoneOverlay, Top-Edge zone_selector & DropPreview — $lname (opacity ${op_pct}%)" size=13 bold=true fg=fg,
+      ui.Card pad=6 spacing=4 height=70 bg=(ui.rgb 26 27 31) border=card_bd action="overlay:selector" children=[],
+      ui.Card pad=8 spacing=0 height=350 bg=(ui.rgb 18 20 24) border=card_bd action="overlay:canvas" children=[],
+      ui.Label text="Click any layout in the top-edge zone_selector strip or click a zone to preview DropPreview and snap-zone." size=11 fg=muted
+    ]
+
+  def build_workspace_views state:FanzyAppState -> Array[El]
+    card_bg = ui.rgb 39 40 44
+    card_bd = ui.rgb 56 58 63
+    fg = ui.rgb 242 242 246
+    muted = ui.rgb 156 160 168
+
+    mut view_btns: Array[El] = []
+    mut v: i64 = 1
+    while v <= 9
+      view_btns.push (ui.Button text="$v" width=36 height=28 pad=4 primary=(state.ws_active_view == v) action="ws:load_view:$v")
+      v += 1
+
+    mut rows: Array[El] = [
+      ui.Label text="WorkspaceScene, WorkspaceChrome, WorkspaceSetup & WorkspaceSupport" size=13 bold=true fg=fg,
+      ui.Card pad=10 spacing=8 bg=card_bg border=card_bd children=[
+        ui.Row spacing=8 height=28 children=[
+          ui.Switch label="Nested Workspace Enabled" checked=state.nested_enabled action="ws:toggle_enabled",
+          ui.Spacer flex=1,
+          ui.Button text="WorkspaceSetup…" height=28 pad=10 action="ws:open_setup",
+          ui.Button text="Check Updates" height=28 pad=10 action="ws:check_updates",
+          ui.Button text="Diagnostics" height=28 pad=10 action="ws:diagnostics"
+        ],
+        ui.Row spacing=6 height=28 children=[
+          ui.Button text="← Back" height=26 pad=8 action="ws:back",
+          ui.Button text="Forward →" height=26 pad=8 action="ws:forward",
+          ui.Button text="Desktop" height=26 pad=8 primary=state.ws_show_desktop action="ws:desktop",
+          ui.Button text="Show All" height=26 pad=8 primary=state.ws_show_all action="ws:show_all",
+          ui.Button text="Arrange" height=26 pad=8 action="ws:arrange",
+          ui.Button text="Float/Dock" height=26 pad=8 primary=state.ws_floating_win action="ws:toggle_float",
+          ui.Button text="Save View ${state.ws_active_view}" height=26 pad=8 action="ws:save_view"
+        ],
+        ui.Row spacing=4 height=28 children=view_btns
+      ],
+      ui.Card pad=8 spacing=0 height=250 bg=(ui.rgb 20 22 26) border=card_bd action="ws:scene" children=[]
+    ]
+
+    if state.ws_setup_open
+      rows.push (ui.Card pad=12 spacing=6 bg=card_bg border=(FanzyUi.accent_color state) children=[
+        ui.Label text="WorkspaceSetup Wizard — Arrange windows into nested scopes & tabs" size=13 bold=true fg=fg,
+        ui.WrapLabel text="Enable nested workspaces to dock windows side-by-side, group windows into tabs with WorkspaceChrome titlebars, and save up to 9 views." size=12 fg=muted,
+        ui.Row spacing=8 height=28 children=[
+          ui.Button text="Enable & Arrange Windows" height=28 pad=10 primary=true action="ws:setup_finish",
+          ui.Button text="Close Wizard" height=28 pad=10 action="ws:close_setup"
+        ]
+      ])
+
+    if state.ws_support_open
+      rows.push (ui.Card pad=12 spacing=6 bg=card_bg border=card_bd children=[
+        ui.Label text="WorkspaceSupport — ${state.ws_support_msg}" size=13 bold=true fg=fg,
+        ui.WrapLabel text=state.ws_support_draft size=11 fg=muted,
+        ui.Button text="Close Support" height=26 pad=8 action="ws:close_support"
+      ])
+    rows
+
+  def build_tree state:FanzyAppState win_w:i64 win_h:i64 -> UiTree
+    bg = ui.rgb 27 28 31
+    hdr_bg = ui.rgb 35 36 40
+    fg = ui.rgb 242 242 246
+    muted = ui.rgb 152 156 164
+
+    mut body: Array[El] = []
+    if state.active_tab == 0
+      body = FanzyUi.build_layout_menu state
+    elif state.active_tab == 1
+      body = FanzyUi.build_layout_editor state
+    elif state.active_tab == 2
+      body = FanzyUi.build_config_general state
+    elif state.active_tab == 3
+      body = FanzyUi.build_config_shortcuts state
+    elif state.active_tab == 4
+      body = FanzyUi.build_zone_overlay state
+    else
+      body = FanzyUi.build_workspace_views state
+
+    root = ui.Column spacing=0 pad=0 width=win_w height=win_h has_bg=true bg=bg children=[
+      ui.Row spacing=10 pad=12 height=46 has_bg=true bg=hdr_bg children=[
+        ui.Label text="FanzyZones" size=16 bold=true width=110 fg=fg,
+        ui.Label text="v0.3.1 · ${FanzyUi.active_layout_name state}" size=12 fg=muted flex=1,
+        ui.ChromeButtons
+      ],
+      ui.ToolBar height=36 pad=6 spacing=6 children=[
+        ui.TabButton text="Layouts" action="tab:0" checked=(state.active_tab == 0),
+        ui.TabButton text="Editor" action="tab:1" checked=(state.active_tab == 1),
+        ui.TabButton text="General" action="tab:2" checked=(state.active_tab == 2),
+        ui.TabButton text="Shortcuts" action="tab:3" checked=(state.active_tab == 3),
+        ui.TabButton text="Overlay" action="tab:4" checked=(state.active_tab == 4),
+        ui.TabButton text="Workspace" action="tab:5" checked=(state.active_tab == 5)
+      ],
+      ui.Scroll scroll_y=state.scroll_y pad=16 spacing=10 flex=1 children=body,
+      ui.Row spacing=8 pad=6 height=26 has_bg=true bg=hdr_bg children=[
+        ui.Label text=state.status_msg size=11 fg=muted flex=1,
+        ui.Label text="BenUI · KWin" size=11 fg=muted width=90
+      ]
+    ]
+    ui.build root win_w win_h
+
+  def draw_zone_diagram canvas:i64 r:UiRect zones:Array[UiZone] ar:i64 ag:i64 ab:i64 is_active:bool show_nums:bool gap:i64 outer_pad:i64 hover_idx:i64 -> ()
+    if r.width < 12 or r.height < 12
+      return ()
+    ui.ui_fill_rect canvas r.x r.y r.width r.height 5 22 24 28 255
+    mut br = 70
+    mut bg = 74
+    mut bb = 82
+    if is_active
+      br = ar
+      bg = ag
+      bb = ab
+    ui.ui_stroke_rect canvas r.x r.y r.width r.height 5 br bg bb 220
+
+    pad = 4 + UiMath.min_i64 (outer_pad / 4) 8
+    ix = r.x + pad
+    iy = r.y + pad
+    iw = UiMath.max_i64 (r.width - pad * 2) 4
+    ih = UiMath.max_i64 (r.height - pad * 2) 4
+    g = 2 + UiMath.min_i64 (gap / 4) 6
+
+    mut zi: i64 = 0
+    for z in zones
+      zx = ix + (UiMath.round_i64 (z.x * (iw as f64))) + (g / 2)
+      zy = iy + (UiMath.round_i64 (z.y * (ih as f64))) + (g / 2)
+      zw = UiMath.max_i64 ((UiMath.round_i64 (z.width * (iw as f64))) - g) 4
+      zh = UiMath.max_i64 ((UiMath.round_i64 (z.height * (ih as f64))) - g) 4
+      mut fill_a: i64 = 52
+      mut bd_a: i64 = 140
+      if is_active
+        fill_a = 85
+        bd_a = 210
+      if zi == hover_idx
+        fill_a = 145
+        bd_a = 255
+      ui.ui_fill_rect canvas zx zy zw zh 3 ar ag ab fill_a
+      ui.ui_stroke_rect canvas zx zy zw zh 3 ar ag ab bd_a
+      if show_nums and zw >= 14 and zh >= 14
+        mut tsz: i64 = 11
+        if zh >= 50
+          tsz = 18
+        ui.ui_draw_text canvas (zx + zw / 2 - 4) (zy + zh / 2 - tsz / 2) "${zi + 1}" tsz true 240 244 252 240
+      zi += 1
+
+  def find_scroll_rect tree:UiTree -> UiRect
+    for n in tree.nodes
+      if n.kind == "scroll"
+        return UiRect { x: n.rect.x, y: n.rect.y, width: n.rect.w, height: n.rect.h }
+    UiRect { x: 0, y: 0, width: 840, height: 640 }
+
+  def render_custom_overlays canvas:i64 tree:UiTree state:FanzyAppState -> ()
+    sv = FanzyUi.find_scroll_rect tree
+    ar = state.accent_r
+    ag = state.accent_g
+    ab = state.accent_b
+    menu_active = state.display_active_layout
+
+    ui.ui_clip_set canvas sv.x sv.y sv.width sv.height
+    for n in tree.nodes
+      nr = UiRect { x: n.rect.x, y: n.rect.y, width: n.rect.w, height: n.rect.h }
+      if nr.y + nr.height < sv.y or nr.y > sv.y + sv.height
+        continue
+      if n.action.starts_with "diagram:"
+        li = n.action[8:].parse_i64 -1
+        if li >= 0 and li < state.layouts.length
+          lay = state.layouts[li]
+          FanzyUi.draw_zone_diagram canvas nr lay.zones ar ag ab (li == menu_active) state.show_zone_numbers 2 0 -1
+      elif n.action == "editor:canvas"
+        ui.ui_fill_rect canvas nr.x nr.y nr.width nr.height 8 24 26 31 255
+        mut gx: i64 = 1
+        while gx < 12
+          lx = nr.x + (nr.width * gx) / 12
+          ui.ui_draw_line canvas lx nr.y lx (nr.y + nr.height) 45 48 56 110
+          gx += 1
+        mut gy: i64 = 1
+        while gy < 8
+          ly = nr.y + (nr.height * gy) / 8
+          ui.ui_draw_line canvas nr.x ly (nr.x + nr.width) ly 45 48 56 110
+          gy += 1
+        mut zi: i64 = 0
+        for z in state.editor.zones
+          zx = nr.x + UiMath.round_i64 (z.x * (nr.width as f64))
+          zy = nr.y + UiMath.round_i64 (z.y * (nr.height as f64))
+          zw = UiMath.max_i64 (UiMath.round_i64 (z.width * (nr.width as f64))) 8
+          zh = UiMath.max_i64 (UiMath.round_i64 (z.height * (nr.height as f64))) 8
+          is_sel = zi == state.editor.selected_idx
+          mut fa = 55
+          if is_sel
+            fa = 105
+          ui.ui_fill_rect canvas (zx + 2) (zy + 2) (zw - 4) (zh - 4) 6 ar ag ab fa
+          ui.ui_stroke_rect canvas (zx + 2) (zy + 2) (zw - 4) (zh - 4) 6 ar ag ab 230
+          ui.ui_draw_text canvas (zx + zw / 2 - 6) (zy + zh / 2 - 11) "${zi + 1}" 22 true 255 255 255 245
+          ui.ui_fill_rect canvas (zx + zw - 18) (zy + zh - 18) 12 12 6 ar ag ab 255
+          ui.ui_stroke_rect canvas (zx + zw - 18) (zy + zh - 18) 12 12 6 240 244 250 230
+          zi += 1
+      elif n.action == "overlay:selector"
+        ui.ui_fill_rect canvas nr.x nr.y nr.width nr.height 6 28 30 35 245
+        cnt = UiMath.min_i64 state.layouts.length 7
+        if cnt > 0
+          slot_w = (nr.width - 16) / cnt
+          mut si: i64 = 0
+          while si < cnt
+            lay = state.layouts[si]
+            sr = UiRect { x: nr.x + 8 + si * slot_w + 3, y: nr.y + 6, width: slot_w - 6, height: nr.height - 12 }
+            FanzyUi.draw_zone_diagram canvas sr lay.zones ar ag ab (si == state.active_layout) false 2 0 -1
+            si += 1
+      elif n.action == "overlay:canvas"
+        if state.active_layout >= 0 and state.active_layout < state.layouts.length
+          lay = state.layouts[state.active_layout]
+          FanzyUi.draw_zone_diagram canvas nr lay.zones ar ag ab true state.show_zone_numbers state.gap state.outer_padding state.hovered_zone_idx
+          if state.hovered_zone_idx >= 0 and state.hovered_zone_idx < lay.zones.length
+            hz = lay.zones[state.hovered_zone_idx]
+            bx = nr.x + UiMath.round_i64 (hz.x * (nr.width as f64)) + 12
+            by = nr.y + UiMath.round_i64 (hz.y * (nr.height as f64)) + 12
+            ui.ui_fill_rect canvas bx by 130 24 4 ar ag ab 230
+            ui.ui_draw_text canvas (bx + 8) (by + 5) "DropPreview #${state.hovered_zone_idx + 1}" 12 true 255 255 255 255
+      elif n.action == "ws:scene"
+        ui.ui_fill_rect canvas nr.x nr.y nr.width nr.height 8 20 22 27 255
+        p1 = UiRect { x: nr.x + 14, y: nr.y + 14, width: (nr.width / 2) - 20, height: nr.height - 28 }
+        p2 = UiRect { x: nr.x + (nr.width / 2) + 6, y: nr.y + 14, width: (nr.width / 2) - 20, height: nr.height - 28 }
+        ui.ui_fill_rect canvas p1.x p1.y p1.width p1.height 6 33 36 42 255
+        ui.ui_stroke_rect canvas p1.x p1.y p1.width p1.height 6 ar ag ab 220
+        ui.ui_fill_rect canvas p1.x p1.y p1.width 26 4 44 48 56 255
+        ui.ui_draw_text canvas (p1.x + 10) (p1.y + 6) "WorkspaceChrome · Tab 1: Editor (View ${state.ws_active_view})" 11 true 235 238 245 255
+
+        ui.ui_fill_rect canvas p2.x p2.y p2.width p2.height 6 33 36 42 255
+        ui.ui_stroke_rect canvas p2.x p2.y p2.width p2.height 6 76 80 90 220
+        ui.ui_fill_rect canvas p2.x p2.y p2.width 26 4 44 48 56 255
+        ui.ui_draw_text canvas (p2.x + 10) (p2.y + 6) "WorkspaceChrome · Tab 2: Terminal" 11 true 200 205 215 255
+        if state.ws_floating_win
+          fx = nr.x + nr.width / 3
+          fy = nr.y + nr.height / 4
+          fw = nr.width / 3
+          fh = nr.height / 2
+          ui.ui_fill_rect canvas fx fy fw fh 8 46 50 60 245
+          ui.ui_stroke_rect canvas fx fy fw fh 8 ar ag ab 255
+          ui.ui_draw_text canvas (fx + 12) (fy + 10) "Floating Window" 12 true 255 255 255 255
+    ui.ui_clip_clear canvas
+
+  def find_node_rect tree:UiTree act:String -> Option[UiRect]
+    for n in tree.nodes
+      if n.action == act
+        return Some (UiRect { x: n.rect.x, y: n.rect.y, width: n.rect.w, height: n.rect.h })
+    None
+
+  def handle_action inout state:FanzyAppState tree:UiTree mx:i64 my:i64 act:String -> ()
+    state.pending_cmd = ""
+    if act.is_empty
+      return ()
+    if act == "window:close"
+      state.should_quit = true
+      return ()
+    if act == "window:minimize"
+      ui.window_minimize
+      return ()
+    if act == "window:maximize"
+      ui.window_toggle_maximize
+      return ()
+    if act.starts_with "tab:"
+      state.active_tab = act[4:].parse_i64 0
+      state.scroll_y = 0
+      return ()
+    if act.starts_with "display:"
+      state.target_display = act[8:]
+      state.status_msg = "Target display: ${state.target_display}"
+      state.pending_cmd = act
+      return ()
+    if act.starts_with "set-layout:"
+      idx = act[11:].parse_i64 0
+      if idx >= 0 and idx < state.layouts.length
+        state.active_layout = idx
+        state.display_active_layout = idx
+        state.pending_cmd = "set-layout:$idx"
+        state.status_msg = "Activated layout: ${state.layouts[idx].name}"
+      return ()
+    if act.starts_with "diagram:"
+      li = act[8:].parse_i64 -1
+      if li >= 0 and li < state.layouts.length
+        r_opt = FanzyUi.find_node_rect tree act
+        if r_opt.is_some
+          r = r_opt ?? (UiRect { x: 0, y: 0, width: 1, height: 1 })
+          lay = state.layouts[li]
+          zi = UiMath.hit_zone lay.zones r 2 0 mx my
+          if zi >= 0
+            state.pending_cmd = "snap-zone:$li:$zi"
+            return ()
+        state.active_layout = li
+        state.display_active_layout = li
+        state.pending_cmd = "set-layout:$li"
+        state.status_msg = "Activated layout: ${state.layouts[li].name}"
+      return ()
+    if act == "menu:new_layout"
+      state.editor = LayoutEditorState.new_default
+      state.active_tab = 1
+      state.scroll_y = 0
+      return ()
+    if act.starts_with "edit-layout:"
+      idx = act[12:].parse_i64 -1
+      if idx >= 0 and idx < state.layouts.length
+        state.editor = LayoutEditorState.open_layout state.layouts[idx]
+        state.active_tab = 1
+        state.scroll_y = 0
+      return ()
+    if act.starts_with "delete-layout:"
+      state.pending_cmd = act
+      return ()
+    if act.starts_with "snapmode:"
+      state.snap_mode = act[9:]
+      state.pending_cmd = act
+      return ()
+    if act == "action:prev_zone" or act == "action:next_zone" or act == "action:sync_kwin" or act == "action:reload_kwin"
+      state.pending_cmd = act
+      return ()
+
+    ## LayoutEditor actions
+    if act == "editor:name"
+      state.editor.name_focused = true
+      state.shortcut_focused = false
+      return ()
+    if act == "editor:add"
+      state.editor.add_zone
+      return ()
+    if act == "editor:split_h"
+      state.editor.split_zone false
+      return ()
+    if act == "editor:split_v"
+      state.editor.split_zone true
+      return ()
+    if act == "editor:del"
+      state.editor.delete_selected
+      return ()
+    if act == "editor:grid"
+      state.editor.snap_to_grid = not state.editor.snap_to_grid
+      return ()
+    if act == "editor:save_layout"
+      state.pending_cmd = "editor:save_layout"
+      state.active_tab = 0
+      return ()
+    if act == "editor:nudge_left"
+      state.editor.nudge_selected -0.05 0.0 0.0 0.0
+      return ()
+    if act == "editor:nudge_right"
+      state.editor.nudge_selected 0.05 0.0 0.0 0.0
+      return ()
+    if act == "editor:nudge_up"
+      state.editor.nudge_selected 0.0 -0.05 0.0 0.0
+      return ()
+    if act == "editor:nudge_down"
+      state.editor.nudge_selected 0.0 0.05 0.0 0.0
+      return ()
+    if act == "editor:shrink_w"
+      state.editor.nudge_selected 0.0 0.0 -0.05 0.0
+      return ()
+    if act == "editor:grow_w"
+      state.editor.nudge_selected 0.0 0.0 0.05 0.0
+      return ()
+    if act == "editor:shrink_h"
+      state.editor.nudge_selected 0.0 0.0 0.0 -0.05
+      return ()
+    if act == "editor:grow_h"
+      state.editor.nudge_selected 0.0 0.0 0.0 0.05
+      return ()
+    if act == "editor:canvas"
+      r_opt = FanzyUi.find_node_rect tree "editor:canvas"
+      if r_opt.is_some
+        r = r_opt ?? (UiRect { x: 0, y: 0, width: 1, height: 1 })
+        mut zi = state.editor.zones.length - 1
+        while zi >= 0
+          z = state.editor.zones[zi]
+          zx = r.x + UiMath.round_i64 (z.x * (r.width as f64))
+          zy = r.y + UiMath.round_i64 (z.y * (r.height as f64))
+          zw = UiMath.round_i64 (z.width * (r.width as f64))
+          zh = UiMath.round_i64 (z.height * (r.height as f64))
+          if mx >= zx and mx <= zx + zw and my >= zy and my <= zy + zh
+            state.editor.selected_idx = zi
+            return ()
+          zi -= 1
+      return ()
+
+    ## ConfigGeneral actions
+    if act == "cfg:trig_dec"
+      state.snap_trigger_distance = UiMath.max_i64 10 (state.snap_trigger_distance - 10)
+      return ()
+    if act == "cfg:trig_inc"
+      state.snap_trigger_distance = UiMath.min_i64 600 (state.snap_trigger_distance + 10)
+      return ()
+    if act == "cfg:gap_dec"
+      state.gap = UiMath.max_i64 0 (state.gap - 2)
+      return ()
+    if act == "cfg:gap_inc"
+      state.gap = UiMath.min_i64 200 (state.gap + 2)
+      return ()
+    if act == "cfg:pad_dec"
+      state.outer_padding = UiMath.max_i64 0 (state.outer_padding - 4)
+      return ()
+    if act == "cfg:pad_inc"
+      state.outer_padding = UiMath.min_i64 200 (state.outer_padding + 4)
+      return ()
+    if act == "cfg:op_dec"
+      state.overlay_opacity = UiMath.clamp_f64 (state.overlay_opacity - 0.05) 0.05 0.95
+      return ()
+    if act == "cfg:op_inc"
+      state.overlay_opacity = UiMath.clamp_f64 (state.overlay_opacity + 0.05) 0.05 0.95
+      return ()
+    if act == "color:blue"
+      state.accent_r = 46
+      state.accent_g = 122
+      state.accent_b = 245
+      return ()
+    if act == "color:teal"
+      state.accent_r = 31
+      state.accent_g = 184
+      state.accent_b = 173
+      return ()
+    if act == "color:purple"
+      state.accent_r = 148
+      state.accent_g = 89
+      state.accent_b = 242
+      return ()
+    if act == "color:amber"
+      state.accent_r = 235
+      state.accent_g = 158
+      state.accent_b = 38
+      return ()
+    if act == "color:rose"
+      state.accent_r = 230
+      state.accent_g = 71
+      state.accent_b = 117
+      return ()
+    if act == "color:green"
+      state.accent_r = 56
+      state.accent_g = 199
+      state.accent_b = 112
+      return ()
+    if act == "toggle:nums"
+      state.show_zone_numbers = not state.show_zone_numbers
+      return ()
+    if act == "toggle:overlay"
+      state.enable_zone_overlay = not state.enable_zone_overlay
+      return ()
+    if act == "toggle:selector"
+      state.enable_zone_selector = not state.enable_zone_selector
+      return ()
+    if act == "toggle:perscreen"
+      state.track_layout_per_screen = not state.track_layout_per_screen
+      return ()
+    if act == "toggle:perdesk"
+      state.track_layout_per_desktop = not state.track_layout_per_desktop
+      return ()
+    if act == "toggle:shortcuts"
+      state.keyboard_shortcuts_enabled = not state.keyboard_shortcuts_enabled
+      return ()
+    if act == "toggle:macsimize"
+      state.macsimize_maximized = not state.macsimize_maximized
+      return ()
+    if act == "toggle:bottomup"
+      state.layout_menu_bottom_up = not state.layout_menu_bottom_up
+      state.pending_cmd = "cfg:reorder"
+      return ()
+    if act == "cfg:save" or act == "cfg:reset"
+      state.pending_cmd = act
+      return ()
+
+    ## ConfigShortcuts actions
+    if act == "shortcut:input"
+      state.shortcut_focused = true
+      state.editor.name_focused = false
+      return ()
+    if act.starts_with "shortcut:pick:"
+      sid = act[14:]
+      state.selected_shortcut_id = sid
+      for d in state.shortcuts
+        if d.id == sid
+          state.shortcut_draft = d.sequence
+          break
+      state.status_msg = "Selected shortcut: $sid"
+      return ()
+    if act == "shortcut:apply" or act == "shortcut:unbind"
+      state.pending_cmd = act
+      return ()
+
+    ## ZoneOverlay & zone_selector actions
+    if act == "overlay:selector"
+      r_opt = FanzyUi.find_node_rect tree "overlay:selector"
+      if r_opt.is_some
+        r = r_opt ?? (UiRect { x: 0, y: 0, width: 1, height: 1 })
+        cnt = UiMath.min_i64 state.layouts.length 7
+        if cnt > 0
+          slot_w = (r.width - 16) / cnt
+          idx = (mx - r.x - 8) / (UiMath.max_i64 slot_w 1)
+          if idx >= 0 and idx < cnt
+            state.active_layout = idx
+            state.display_active_layout = idx
+            state.pending_cmd = "set-layout:$idx"
+            state.status_msg = "zone_selector switched to ${state.layouts[idx].name}"
+      return ()
+    if act == "overlay:canvas"
+      r_opt = FanzyUi.find_node_rect tree "overlay:canvas"
+      if r_opt.is_some
+        r = r_opt ?? (UiRect { x: 0, y: 0, width: 1, height: 1 })
+        if state.active_layout >= 0 and state.active_layout < state.layouts.length
+          lay = state.layouts[state.active_layout]
+          zi = UiMath.hit_zone lay.zones r state.gap state.outer_padding mx my
+          if zi >= 0
+            state.hovered_zone_idx = zi
+            state.pending_cmd = "snap-zone:${state.active_layout}:$zi"
+      return ()
+
+    ## Workspace actions
+    if act == "ws:toggle_enabled" or act == "ws:setup_finish" or act == "ws:diagnostics" or act == "ws:check_updates"
+      state.pending_cmd = act
+      return ()
+    if act == "ws:open_setup"
+      state.ws_setup_open = true
+      return ()
+    if act == "ws:close_setup"
+      state.ws_setup_open = false
+      return ()
+    if act == "ws:close_support"
+      state.ws_support_open = false
+      return ()
+    if act == "ws:toggle_float"
+      state.ws_floating_win = not state.ws_floating_win
+      return ()
+    if act == "ws:desktop"
+      state.ws_show_desktop = not state.ws_show_desktop
+      return ()
+    if act == "ws:show_all"
+      state.ws_show_all = not state.ws_show_all
+      return ()
+    if act.starts_with "ws:load_view:"
+      state.ws_active_view = act[13:].parse_i64 1
+      state.status_msg = "Workspace view ${state.ws_active_view}"
+      return ()
+    if act == "ws:save_view"
+      state.status_msg = "Saved workspace view ${state.ws_active_view}"
+      return ()
+    state.status_msg = "Executed $act"

@@ -1,0 +1,725 @@
+## Pure-BenLang entry point for FanzyZones (CLI subcommands + D-Bus/KWin IPC + BenUI desktop window)
+## Ported 1-to-1 from fanzyzones-kde/src/main.rs
+import env
+import fs
+import json
+import process
+import string
+import time
+import ui
+import core.config
+import ui.main_window
+
+def print_usage -> ()
+  print """
+    FanzyZones 0.3.1 — Pure-BenLang Zone Tiling & Nested Workspace Manager
+
+    Usage: fanzyzones_ben [OPTIONS] [COMMAND]
+
+    Options:
+      -h, --help       Print help
+      -V, --version    Print version
+
+    Commands:
+      config-path      Print the settings file path
+      print-config     Print the current settings JSON
+      reset-config     Replace settings with defaults
+      import-config    Import settings and layouts from a JSON file
+      state-json       Print applet state JSON
+      invoke-action    Invoke a visual-menu JSON action and print updated state JSON
+      set-layout       Select the active layout by index, id, or name
+      snap-zone        Snap the focused window to a one-based zone
+      shortcuts        Print FanzyZones global shortcuts as JSON
+      set-shortcut     Rebind a FanzyZones shortcut by id
+      write-config     Write current JSON settings into KWin script config (kwinrc)
+      reload-kwin      Ask KWin to reconfigure
+      install          Install or upgrade Plasma integration, D-Bus service, and KWin config
+      install-plasmoid Install Plasma applet / D-Bus service / fanzyzones:// handler
+      disable          Disable the KWin script and nested workspace
+      workspace        Control the nested workspace (status, enable, disable, save-view, load-view, ...)
+      handle-url       Handle an allowlisted fanzyzones:// command URL
+      diagnostics      Prepare a local problem-report draft JSON
+      check-updates    Check the latest stable release
+      serve-workspace  Run D-Bus workspace persistence helper
+  """
+
+def applet_state_json settings:Settings status_txt:String -> String
+  json.obj [
+    JsonHelper.kv_raw "settings" settings.compact_json,
+    json.kv "status" status_txt,
+    json.kv "trayIconSource" "",
+    json.kv "service" KwinBridge.dbus_service,
+    json.kv "path" KwinBridge.dbus_path,
+    json.kv "interface" KwinBridge.dbus_interface
+  ]
+
+def invoke_action_payload payload:String -> String ! String
+  p = payload.trim
+  if not (p.starts_with "{")
+    fail "invoke-action payload must be a JSON object"
+  act = JsonHelper.unquote ((JsonHelper.extract_field p "action") ?? "")
+  if act.is_empty
+    fail "missing action in payload"
+
+  if act == "workspace"
+    cmd_raw = (JsonHelper.extract_field p "command") ?? "{}"
+    _ = (WorkspaceStore.dispatch cmd_raw)?
+    s = (Settings.load_or_default).value_or Settings.default_settings
+    return applet_state_json s "Nested workspace ready"
+
+  mut settings = (Settings.load_or_default).value_or Settings.default_settings
+
+  if act == "setLayout"
+    lay_idx = ((JsonHelper.extract_field p "layout") ?? "-1").parse_i64 -1
+    if lay_idx < 0 or lay_idx >= settings.layouts.length
+      fail "layout ${lay_idx + 1} does not exist"
+    disp_opt = JsonHelper.extract_field p "display"
+    if disp_opt.is_some
+      disp = JsonHelper.unquote (disp_opt ?? "")
+      if not disp.is_empty
+        settings.set_display_layout disp settings.layouts[lay_idx].id
+    settings.active_layout = lay_idx
+    _ = (settings.save)?
+    KwinBridge.write_settings settings
+    _ = KwinBridge.set_runtime_layout lay_idx
+    return applet_state_json settings "KWin integration ready"
+
+  if act == "syncActiveLayout"
+    lay_idx = ((JsonHelper.extract_field p "layout") ?? "-1").parse_i64 -1
+    if lay_idx < 0 or lay_idx >= settings.layouts.length
+      fail "layout ${lay_idx + 1} does not exist"
+    settings.active_layout = lay_idx
+    _ = (settings.save)?
+    KwinBridge.write_settings settings
+    return applet_state_json settings "KWin integration ready"
+
+  if act == "updateSettings"
+    patch_raw = (JsonHelper.extract_field p "patch") ?? "{}"
+    settings.apply_patch patch_raw
+    _ = (settings.save)?
+    KwinBridge.write_settings settings
+    _ = KwinBridge.reload_kwin
+    return applet_state_json settings "KWin integration ready"
+
+  if act == "snap"
+    lay_idx = ((JsonHelper.extract_field p "layout") ?? "${settings.active_layout}").parse_i64 settings.active_layout
+    zone_idx = ((JsonHelper.extract_field p "zone") ?? "0").parse_i64 0
+    _ = (SnapEngine.snap_to_zone settings lay_idx zone_idx)?
+    return applet_state_json settings "KWin integration ready"
+
+  if act == "setSnapMode"
+    mstr = JsonHelper.unquote ((JsonHelper.extract_field p "mode") ?? "modifier")
+    settings.snap_mode = SnapMode.from_str mstr
+    _ = (settings.save)?
+    KwinBridge.write_settings settings
+    return applet_state_json settings "KWin integration ready"
+
+  if act == "saveLayout"
+    res_raw = (JsonHelper.extract_field p "result") ?? "{}"
+    mut nm = JsonHelper.unquote ((JsonHelper.extract_field res_raw "name") ?? "My Layout")
+    nm = nm.trim
+    if nm.is_empty
+      nm = "My Layout"
+    mut lid = JsonHelper.unquote ((JsonHelper.extract_field res_raw "id") ?? "")
+    if lid.is_empty or lid == "null"
+      lid = "custom.${(time.now_millis).value}"
+    z_arr_raw = (JsonHelper.extract_field res_raw "zones") ?? "[]"
+    mut zs: Array[Zone] = []
+    mut zi: i64 = 0
+    for zobj in JsonHelper.split_array z_arr_raw
+      zs.push (Zone.parse_zone zobj zi)
+      zi += 1
+    if zs.is_empty
+      fail "layout editor returned no zones"
+    settings.upsert_layout (Layout.custom lid nm zs)
+    _ = (settings.save)?
+    KwinBridge.write_settings settings
+    return applet_state_json settings "KWin integration ready"
+
+  if act == "deleteLayout"
+    lay_idx = ((JsonHelper.extract_field p "layout") ?? "-1").parse_i64 -1
+    _ = (settings.delete_custom_layout lay_idx)?
+    _ = (settings.save)?
+    KwinBridge.write_settings settings
+    return applet_state_json settings "KWin integration ready"
+
+  if act == "sync"
+    _ = KwinBridge.sync settings true
+    return applet_state_json settings "KWin integration ready"
+
+  if act == "reloadSettings"
+    KwinBridge.write_settings settings
+    _ = KwinBridge.reload_kwin
+    return applet_state_json settings "KWin integration ready"
+
+  if act == "reloadKwin"
+    _ = KwinBridge.reload_kwin
+    return applet_state_json settings "KWin integration ready"
+
+  if act == "previousZone" or act == "nextZone" or act == "openSettings" or act == "revealConfig" or act == "about" or act == "debugPlacement"
+    return applet_state_json settings "KWin integration ready"
+
+  fail "unknown visual menu action '$act'"
+
+def has_flag args:Array[String] flag:String -> bool
+  for a in args
+    if a == flag
+      return true
+  false
+
+def flag_value args:Array[String] flag:String -> Option[String]
+  mut i: i64 = 0
+  while i < args.length
+    if args[i] == flag and i + 1 < args.length
+      return Some args[i + 1]
+    elif args[i].starts_with "$flag="
+      return Some args[i][(flag.length + 1):]
+    i += 1
+  None
+
+def run_cli args:Array[String] -> i64
+  cmd = args[0]
+
+  if cmd == "--help" or cmd == "-h" or cmd == "help"
+    print_usage
+    return 0
+
+  if cmd == "--version" or cmd == "-V" or cmd == "version"
+    print "fanzyzones_ben 0.3.1"
+    return 0
+
+  if cmd == "config-path"
+    print Settings.settings_path
+    return 0
+
+  if cmd == "print-config"
+    s = (Settings.load_or_default).value_or Settings.default_settings
+    print s.pretty_json
+    return 0
+
+  if cmd == "reset-config"
+    s = Settings.default_settings
+    res = s.save
+    if res.is_err
+      print "error: ${res.error}"
+      return 1
+    print "Wrote ${res.value_or ""}"
+    return 0
+
+  if cmd == "import-config"
+    if args.length < 2
+      print "error: import-config requires <path>"
+      return 1
+    imp = Settings.import_from args[1]
+    if imp.is_err
+      print "error: ${imp.error}"
+      return 1
+    s = imp.value_or Settings.default_settings
+    sv = s.save
+    if sv.is_err
+      print "error: ${sv.error}"
+      return 1
+    print "Imported ${sv.value_or ""}"
+    if has_flag args "--sync"
+      _ = KwinBridge.sync s true
+    return 0
+
+  if cmd == "state-json"
+    s = (Settings.load_or_default).value_or Settings.default_settings
+    _ = s.save
+    mut st = "KWin integration ready"
+    if has_flag args "--sync"
+      st = KwinBridge.sync s true
+    print (applet_state_json s st)
+    return 0
+
+  if cmd == "invoke-action"
+    if args.length < 2
+      print "error: invoke-action requires <payload>"
+      return 1
+    res = invoke_action_payload args[1]
+    if res.is_err
+      print "error: ${res.error}"
+      return 1
+    print (res.value_or "")
+    return 0
+
+  if cmd == "set-layout"
+    if args.length < 2
+      print "error: set-layout requires <layout>"
+      return 1
+    mut s = (Settings.load_or_default).value_or Settings.default_settings
+    idx_res = s.resolve_layout args[1]
+    if idx_res.is_err
+      print "error: ${idx_res.error}"
+      return 1
+    s.active_layout = idx_res.value_or 0
+    s.normalize
+    sv = s.save
+    if sv.is_err
+      print "error: ${sv.error}"
+      return 1
+    print "Selected ${s.active_layout_name} in ${sv.value_or ""}"
+    if has_flag args "--sync"
+      _ = KwinBridge.sync s true
+    return 0
+
+  if cmd == "snap-zone"
+    if args.length < 2
+      print "error: snap-zone requires <zone>"
+      return 1
+    z_one = args[1].parse_i64 0
+    if z_one <= 0
+      print "error: zone must be 1 or greater"
+      return 1
+    s = (Settings.load_or_default).value_or Settings.default_settings
+    mut lay_idx = s.active_layout
+    lay_opt = flag_value args "--layout"
+    if lay_opt.is_some
+      lr = s.resolve_layout (lay_opt ?? "")
+      if lr.is_err
+        print "error: ${lr.error}"
+        return 1
+      lay_idx = lr.value_or 0
+    sr = SnapEngine.snap_to_zone s lay_idx (z_one - 1)
+    if sr.is_err
+      print "error: ${sr.error}"
+      return 1
+    print (sr.value_or "")
+    return 0
+
+  if cmd == "shortcuts"
+    s = (Settings.load_or_default).value_or Settings.default_settings
+    print (ShortcutCatalog.shortcuts_json s)
+    return 0
+
+  if cmd == "set-shortcut"
+    if args.length < 3
+      print "error: set-shortcut requires <id> <sequence>"
+      return 1
+    mut s = (Settings.load_or_default).value_or Settings.default_settings
+    r = ShortcutCatalog.set_foreign_shortcut s args[1] args[2]
+    if r.is_err
+      print "error: ${r.error}"
+      return 1
+    print "Updated shortcut ${args[1]} -> ${args[2]}"
+    return 0
+
+  if cmd == "write-config"
+    s = (Settings.load_or_default).value_or Settings.default_settings
+    _ = s.save
+    KwinBridge.write_settings s
+    print "Wrote KWin config to ${KwinBridge.kwinrc_path}"
+    return 0
+
+  if cmd == "reload-kwin"
+    print KwinBridge.reload_kwin
+    return 0
+
+  if cmd == "install"
+    print (KwinBridge.install_all (has_flag args "--reload"))
+    return 0
+
+  if cmd == "install-plasmoid"
+    print KwinBridge.install_plasmoid
+    return 0
+
+  if cmd == "disable"
+    s = (Settings.load_or_default).value_or Settings.default_settings
+    if s.nested_enabled
+      _ = WorkspaceStore.dispatch "{\"action\":\"disable\"}"
+    print KwinBridge.disable_script
+    return 0
+
+  if cmd == "workspace"
+    if args.length < 2
+      print "error: workspace requires <action>"
+      return 1
+    wact = args[1]
+    if not (WorkspaceStore.is_valid_action wact)
+      print "error: unknown workspace action '$wact'"
+      return 1
+    mut fields: Array[String] = [json.kv "action" wact]
+    disp_o = flag_value args "--display"
+    if disp_o.is_some
+      fields.push (json.kv "display" (disp_o ?? ""))
+    slot_o = flag_value args "--slot"
+    if slot_o.is_some
+      sl = (slot_o ?? "0").parse_i64 0
+      if sl < 1 or sl > 9
+        print "error: slot must be 1 through 9"
+        return 1
+      fields.push (json.kv_int "slot" sl)
+    win_o = flag_value args "--window"
+    if win_o.is_some
+      fields.push (json.kv "window" (win_o ?? ""))
+    tgt_o = flag_value args "--target"
+    if tgt_o.is_some
+      fields.push (json.kv "target" (tgt_o ?? ""))
+    edge_o = flag_value args "--edge"
+    if edge_o.is_some
+      fields.push (json.kv "edge" (edge_o ?? ""))
+    if has_flag args "--group"
+      fields.push (json.kv_bool "group" true)
+    app_o = flag_value args "--app"
+    if app_o.is_some
+      fields.push (json.kv "app" (app_o ?? ""))
+    rect_o = flag_value args "--rect"
+    if rect_o.is_some
+      pr = WorkspaceStore.parse_url "fanzyzones://frame?rect=${rect_o ?? ""}"
+      if pr.is_err
+        print "error: ${pr.error}"
+        return 1
+      r_val = (JsonHelper.extract_field (pr.value_or "{}") "rect") ?? "{}"
+      fields.push (JsonHelper.kv_raw "rect" r_val)
+    dr = WorkspaceStore.dispatch (json.obj fields)
+    if dr.is_err
+      print "error: ${dr.error}"
+      return 1
+    print (dr.value_or "")
+    return 0
+
+  if cmd == "handle-url"
+    if args.length < 2
+      print "error: handle-url requires <url>"
+      return 1
+    pr = WorkspaceStore.parse_url args[1]
+    if pr.is_err
+      print "error: ${pr.error}"
+      return 1
+    dr = WorkspaceStore.dispatch (pr.value_or "{}")
+    if dr.is_err
+      print "error: ${dr.error}"
+      return 1
+    print (dr.value_or "")
+    return 0
+
+  if cmd == "diagnostics"
+    s = (Settings.load_or_default).value_or Settings.default_settings
+    print (WorkspaceStore.diagnostics_json s)
+    return 0
+
+  if cmd == "check-updates"
+    ur = WorkspaceStore.check_updates_json
+    if ur.is_err
+      print "error: ${ur.error}"
+      return 1
+    print (ur.value_or "")
+    return 0
+
+  if cmd == "serve-workspace"
+    print "{\"service\":\"${KwinBridge.dbus_service}\",\"path\":\"${KwinBridge.dbus_path}\",\"status\":\"ready\"}"
+    return 0
+
+  print "error: unrecognized subcommand '$cmd' (try --help)"
+  1
+
+def sync_settings_to_ui s:Settings inout st:FanzyAppState -> ()
+  mut ui_lays: Array[UiLayout] = []
+  for l in s.layouts
+    mut ui_zs: Array[UiZone] = []
+    for z in l.zones
+      ui_zs.push (UiZone { id: z.id, name: z.name, x: z.x, y: z.y, width: z.width, height: z.height })
+    ui_lays.push (UiLayout { id: l.id, name: l.name, is_built_in: l.is_built_in, padding: l.padding, zones: ui_zs })
+  st.layouts = ui_lays
+  st.ordered_indexes = s.ordered_layout_indexes
+  st.active_layout = s.active_layout
+  st.display_active_layout = s.layout_index_for_display st.target_display
+  st.snap_mode = s.snap_mode.mode_str
+  st.snap_trigger_distance = s.snap_trigger_distance
+  st.gap = s.gap
+  st.outer_padding = s.outer_padding
+  st.overlay_opacity = s.overlay_opacity
+  rgb = s.highlight_color.to_rgb255
+  st.accent_r = rgb[0]
+  st.accent_g = rgb[1]
+  st.accent_b = rgb[2]
+  st.show_zone_numbers = s.show_zone_numbers
+  st.enable_zone_overlay = s.enable_zone_overlay
+  st.enable_zone_selector = s.enable_zone_selector
+  st.track_layout_per_screen = s.track_layout_per_screen
+  st.track_layout_per_desktop = s.track_layout_per_desktop
+  st.keyboard_shortcuts_enabled = s.keyboard_shortcuts_enabled
+  st.macsimize_maximized = s.macsimize_maximized
+  st.layout_menu_bottom_up = s.layout_menu_bottom_up
+  st.nested_enabled = s.nested_enabled
+  st.nested_setup_complete = s.nested_setup_complete
+  st.settings_path = Settings.settings_path
+
+  mut ui_scs: Array[UiShortcut] = []
+  for d in ShortcutCatalog.read_shortcuts s
+    ui_scs.push (UiShortcut { id: d.id, friendly: d.friendly, sequence: d.sequence })
+  st.shortcuts = ui_scs
+
+def sync_ui_to_settings st:FanzyAppState inout s:Settings -> ()
+  s.active_layout = st.active_layout
+  s.snap_mode = SnapMode.from_str st.snap_mode
+  s.snap_trigger_distance = st.snap_trigger_distance
+  s.gap = st.gap
+  s.outer_padding = st.outer_padding
+  s.overlay_opacity = st.overlay_opacity
+  s.highlight_color = RgbColor { red: (st.accent_r as f64) / 255.0, green: (st.accent_g as f64) / 255.0, blue: (st.accent_b as f64) / 255.0 }
+  s.show_zone_numbers = st.show_zone_numbers
+  s.enable_zone_overlay = st.enable_zone_overlay
+  s.enable_zone_selector = st.enable_zone_selector
+  s.track_layout_per_screen = st.track_layout_per_screen
+  s.track_layout_per_desktop = st.track_layout_per_desktop
+  s.keyboard_shortcuts_enabled = st.keyboard_shortcuts_enabled
+  s.macsimize_maximized = st.macsimize_maximized
+  s.layout_menu_bottom_up = st.layout_menu_bottom_up
+  s.nested_enabled = st.nested_enabled
+  s.nested_setup_complete = st.nested_setup_complete
+  s.normalize
+
+def make_initial_ui_state s:Settings -> FanzyAppState
+  mut st = FanzyAppState
+    active_tab: 0
+    displays: ["DP-1", "HDMI-A-1"]
+    target_display: "DP-1"
+    layouts: []
+    ordered_indexes: []
+    active_layout: 0
+    display_active_layout: 0
+    snap_mode: "modifier"
+    snap_trigger_distance: 40
+    gap: 0
+    outer_padding: 0
+    overlay_opacity: 0.35
+    accent_r: 46
+    accent_g: 122
+    accent_b: 245
+    show_zone_numbers: true
+    enable_zone_overlay: true
+    enable_zone_selector: false
+    track_layout_per_screen: false
+    track_layout_per_desktop: false
+    keyboard_shortcuts_enabled: true
+    macsimize_maximized: true
+    layout_menu_bottom_up: true
+    nested_enabled: false
+    nested_setup_complete: false
+    settings_path: Settings.settings_path
+    shortcuts: []
+    status_msg: "Active: ${s.active_layout_name} (${s.snap_mode.mode_str})"
+    scroll_y: 0
+    should_quit: false
+    editor: LayoutEditorState.new_default
+    selected_shortcut_id: "snap-zone-1"
+    shortcut_draft: "Meta+Ctrl+1"
+    shortcut_focused: false
+    hovered_zone_idx: 0
+    ws_active_view: 1
+    ws_show_desktop: false
+    ws_show_all: false
+    ws_setup_open: false
+    ws_support_open: false
+    ws_support_draft: ""
+    ws_support_msg: ""
+    ws_floating_win: false
+    pending_cmd: ""
+  sync_settings_to_ui s st
+  st
+
+def process_pending_ui_cmd cmd:String inout s:Settings inout st:FanzyAppState -> ()
+  if cmd.is_empty
+    return ()
+  if cmd.starts_with "display:"
+    st.display_active_layout = s.layout_index_for_display st.target_display
+    return ()
+  if cmd.starts_with "set-layout:"
+    idx = cmd[11:].parse_i64 0
+    if idx >= 0 and idx < s.layouts.length
+      if st.displays.length > 1 and not st.target_display.is_empty
+        s.set_display_layout st.target_display s.layouts[idx].id
+      s.active_layout = idx
+      s.normalize
+      _ = s.save
+      KwinBridge.write_settings s
+      sync_settings_to_ui s st
+    return ()
+  if cmd.starts_with "snap-zone:"
+    parts = cmd[10:].split ":"
+    if parts.length == 2
+      li = parts[0].parse_i64 0
+      zi = parts[1].parse_i64 0
+      st.status_msg = (SnapEngine.snap_to_zone s li zi).value_or "Snap prepared"
+    return ()
+  if cmd.starts_with "delete-layout:"
+    idx = cmd[14:].parse_i64 -1
+    res = s.delete_custom_layout idx
+    if res.is_ok
+      _ = s.save
+      KwinBridge.write_settings s
+      sync_settings_to_ui s st
+      st.status_msg = "Deleted custom layout"
+    else
+      st.status_msg = res.error
+    return ()
+  if cmd.starts_with "snapmode:"
+    s.snap_mode = SnapMode.from_str cmd[9:]
+    _ = s.save
+    KwinBridge.write_settings s
+    sync_settings_to_ui s st
+    st.status_msg = "Snap mode: ${s.snap_mode.mode_str}"
+    return ()
+  if cmd == "action:prev_zone"
+    cnt = s.layouts[s.active_layout].zones.length
+    st.hovered_zone_idx = SnapEngine.prev_zone_index st.hovered_zone_idx cnt
+    st.status_msg = (SnapEngine.snap_to_zone s s.active_layout st.hovered_zone_idx).value_or "Previous zone"
+    return ()
+  if cmd == "action:next_zone"
+    cnt = s.layouts[s.active_layout].zones.length
+    st.hovered_zone_idx = SnapEngine.next_zone_index st.hovered_zone_idx cnt
+    st.status_msg = (SnapEngine.snap_to_zone s s.active_layout st.hovered_zone_idx).value_or "Next zone"
+    return ()
+  if cmd == "action:sync_kwin"
+    sync_ui_to_settings st s
+    _ = s.save
+    st.status_msg = KwinBridge.sync s false
+    return ()
+  if cmd == "action:reload_kwin"
+    st.status_msg = KwinBridge.reload_kwin
+    return ()
+  if cmd == "editor:save_layout"
+    mut nm = st.editor.layout_name.trim
+    if nm.is_empty
+      nm = "My Layout"
+    mut lid = st.editor.layout_id
+    if lid.is_empty
+      lid = "custom.${(time.now_millis).value}"
+    mut zs: Array[Zone] = []
+    mut i: i64 = 0
+    for uz in st.editor.zones
+      cz = LayoutEditorState.clamp_zone uz st.editor.snap_to_grid
+      zs.push (Zone.make i "Zone ${i + 1}" cz.x cz.y cz.width cz.height)
+      i += 1
+    s.upsert_layout (Layout.custom lid nm zs)
+    _ = s.save
+    KwinBridge.write_settings s
+    sync_settings_to_ui s st
+    st.status_msg = "Saved custom layout '$nm' (${zs.length} zones)"
+    return ()
+  if cmd == "cfg:reorder"
+    s.layout_menu_bottom_up = st.layout_menu_bottom_up
+    st.ordered_indexes = s.ordered_layout_indexes
+    return ()
+  if cmd == "cfg:save"
+    sync_ui_to_settings st s
+    _ = s.save
+    KwinBridge.write_settings s
+    sync_settings_to_ui s st
+    st.status_msg = "Saved settings to ${Settings.settings_path}"
+    return ()
+  if cmd == "cfg:reset"
+    s = Settings.default_settings
+    _ = s.save
+    KwinBridge.write_settings s
+    sync_settings_to_ui s st
+    st.status_msg = "Reset settings to defaults"
+    return ()
+  if cmd == "shortcut:apply"
+    r = ShortcutCatalog.set_foreign_shortcut s st.selected_shortcut_id st.shortcut_draft
+    if r.is_ok
+      sync_settings_to_ui s st
+      st.status_msg = "Rebound ${st.selected_shortcut_id} -> ${st.shortcut_draft}"
+    else
+      st.status_msg = r.error
+    return ()
+  if cmd == "shortcut:unbind"
+    _ = ShortcutCatalog.set_foreign_shortcut s st.selected_shortcut_id ""
+    st.shortcut_draft = ""
+    sync_settings_to_ui s st
+    st.status_msg = "Unbound ${st.selected_shortcut_id}"
+    return ()
+  if cmd == "ws:toggle_enabled"
+    s.nested_enabled = not s.nested_enabled
+    _ = s.save
+    KwinBridge.write_settings s
+    sync_settings_to_ui s st
+    return ()
+  if cmd == "ws:setup_finish"
+    s.nested_enabled = true
+    s.nested_setup_complete = true
+    _ = s.save
+    KwinBridge.write_settings s
+    st.ws_setup_open = false
+    sync_settings_to_ui s st
+    st.status_msg = "Nested workspace enabled & arranged"
+    return ()
+  if cmd == "ws:diagnostics"
+    st.ws_support_open = true
+    st.ws_support_msg = "Problem Report Draft"
+    st.ws_support_draft = WorkspaceStore.diagnostics_json s
+    return ()
+  if cmd == "ws:check_updates"
+    st.ws_support_open = true
+    st.ws_support_msg = "Release Check"
+    ur = WorkspaceStore.check_updates_json
+    if ur.is_ok
+      st.ws_support_draft = ur.value_or ""
+    else
+      st.ws_support_draft = ur.error
+    return ()
+
+def run_gui -> i64
+  mut settings = (Settings.load_or_default).value_or Settings.default_settings
+  mut st = make_initial_ui_state settings
+  mut win_w: i64 = 840
+  mut win_h: i64 = 640
+
+  if not (ui.window_open "FanzyZones")
+    print_usage
+    return 0
+
+  init_w = ui.window_width
+  init_h = ui.window_height
+  if init_w >= 480 and init_h >= 360
+    win_w = init_w
+    win_h = init_h
+
+  canvas = ui.canvas_new win_w win_h
+  mut hovered_act = ""
+  while not st.should_quit
+    tree = FanzyUi.build_tree st win_w win_h
+    st.scroll_y = ui.ui_scroll_value tree
+    ui.render_tree_hovered canvas tree hovered_act
+    FanzyUi.render_custom_overlays canvas tree st
+    _ = ui.window_present canvas
+
+    ev = ui.window_wait_event
+    if ev < 0
+      st.should_quit = true
+    elif ev == 1
+      mx = ui.mouse_x
+      my = ui.mouse_y
+      act = ui.hit_test tree mx my
+      FanzyUi.handle_action st tree mx my act
+      process_pending_ui_cmd st.pending_cmd settings st
+    elif ev == 2
+      nw = ui.window_width
+      nh = ui.window_height
+      if nw >= 480 and nh >= 360
+        win_w = nw
+        win_h = nh
+        ui.canvas_resize canvas win_w win_h
+    elif ev == 3
+      st.scroll_y += ui.ui_scroll_dy
+      if st.scroll_y < 0
+        st.scroll_y = 0
+    elif ev == 4
+      kc = ui.key_code
+      ch = ui.key_char
+      if st.editor.name_focused
+        st.editor.layout_name = ui.key_edit st.editor.layout_name kc ch
+      elif st.shortcut_focused
+        st.shortcut_draft = ui.key_edit st.shortcut_draft kc ch
+    elif ev == 5
+      hovered_act = ui.hit_test tree ui.mouse_x ui.mouse_y
+  0
+
+def run_app -> i64
+  if cli_args.length > 1
+    return run_cli cli_args[1:]
+  run_gui
+
+exit (run_app)

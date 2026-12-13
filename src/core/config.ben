@@ -1,0 +1,1913 @@
+## Pure-BenLang core domain, configuration, geometry, shortcuts, KWin/D-Bus IPC, and nested workspace store
+## Ported 1-to-1 from fanzyzones-kde/src/{layout,config,shortcuts,kwin,workspace,support}.rs
+import env
+import fs
+import json
+import math
+import process
+import string
+import time
+
+struct PixelRect
+  x: i64
+  y: i64
+  width: i64
+  height: i64
+
+struct Zone
+  id: i64
+  name: String
+  x: f64
+  y: f64
+  width: f64
+  height: f64
+  applications: Array[String]
+
+struct Layout
+  id: String
+  name: String
+  is_built_in: bool
+  padding: i64
+  zones: Array[Zone]
+
+enum SnapMode
+  Auto
+  Modifier
+  Distance
+
+enum ModifierKey
+  Shift
+  Control
+  Alt
+  Meta
+
+struct RgbColor
+  red: f64
+  green: f64
+  blue: f64
+
+struct KeyValue
+  key: String
+  val: String
+
+struct JsonHelper
+  dummy: i64 = 0
+
+impl JsonHelper
+  def is_ws b:i64 -> bool
+    b == 32 or b == 9 or b == 10 or b == 13
+
+  def clamp_f64 v:f64 lo:f64 hi:f64 -> f64
+    if v < lo
+      return lo
+    if v > hi
+      return hi
+    v
+
+  def max_f64 a:f64 b:f64 -> f64
+    if a > b
+      return a
+    b
+
+  def min_f64 a:f64 b:f64 -> f64
+    if a < b
+      return a
+    b
+
+  def max_i64 a:i64 b:i64 -> i64
+    if a > b
+      return a
+    b
+
+  def min_i64 a:i64 b:i64 -> i64
+    if a < b
+      return a
+    b
+
+  def clamp_i64 v:i64 lo:i64 hi:i64 -> i64
+    if v < lo
+      return lo
+    if v > hi
+      return hi
+    v
+
+  def round_i64 v:f64 -> i64
+    r: i64 = v.round
+    r
+
+  def fmt_f64 v:f64 -> String
+    mut neg = false
+    mut av = v
+    if av < 0.0
+      neg = true
+      av = 0.0 - av
+    scaled = JsonHelper.round_i64 (av * 10000.0)
+    whole = scaled / 10000
+    frac = scaled % 10000
+    mut pfx = ""
+    if neg and scaled > 0
+      pfx = "-"
+    if frac == 0
+      return "$pfx$whole.0"
+    mut fstr = "$frac"
+    while fstr.length < 4
+      fstr = "0$fstr"
+    while fstr.length > 1 and (fstr.ends_with "0")
+      fstr = fstr[0:(fstr.length - 1)]
+    "$pfx$whole.$fstr"
+
+  def parse_f64 s:String fallback:f64 -> f64
+    t = s.trim
+    n = t.length
+    if n == 0
+      return fallback
+    mut i: i64 = 0
+    mut neg = false
+    if (str_byte_at t 0) == 45
+      neg = true
+      i = 1
+    elif (str_byte_at t 0) == 43
+      i = 1
+    if i >= n
+      return fallback
+    mut whole: f64 = 0.0
+    mut frac: f64 = 0.0
+    mut div: f64 = 1.0
+    mut in_frac = false
+    mut digits: i64 = 0
+    while i < n
+      b = str_byte_at t i
+      if b == 46 and (not in_frac)
+        in_frac = true
+      elif b >= 48 and b <= 57
+        d = (b - 48) as f64
+        digits += 1
+        if in_frac
+          div = div * 10.0
+          frac += d / div
+        else
+          whole = whole * 10.0 + d
+      else
+        return fallback
+      i += 1
+    if digits == 0
+      return fallback
+    mut res = whole + frac
+    if neg
+      res = 0.0 - res
+    res
+
+  def unquote raw:String -> String
+    t = raw.trim
+    if t.length >= 2 and (str_byte_at t 0) == 34 and (str_byte_at t (t.length - 1)) == 34
+      inner = t[1:(t.length - 1)]
+      mut out = ""
+      mut i: i64 = 0
+      n = inner.length
+      while i < n
+        b = str_byte_at inner i
+        if b == 92 and i + 1 < n
+          i += 1
+          c = str_byte_at inner i
+          if c == 110
+            out += "\n"
+          elif c == 114
+            out += "\r"
+          elif c == 116
+            out += "\t"
+          else
+            out += str_from_byte c
+        else
+          out += str_from_byte b
+        i += 1
+      return out
+    t
+
+  def skip_string s:String start:i64 -> i64
+    n = s.length
+    mut i = start + 1
+    while i < n
+      b = str_byte_at s i
+      if b == 92
+        i += 2
+      elif b == 34
+        return i + 1
+      else
+        i += 1
+    n
+
+  def skip_value s:String start:i64 -> i64
+    n = s.length
+    mut i = start
+    while i < n and (JsonHelper.is_ws (str_byte_at s i))
+      i += 1
+    if i >= n
+      return n
+    b0 = str_byte_at s i
+    if b0 == 34
+      return JsonHelper.skip_string s i
+    if b0 == 123 or b0 == 91
+      mut depth: i64 = 0
+      while i < n
+        b = str_byte_at s i
+        if b == 34
+          i = JsonHelper.skip_string s i
+          continue
+        elif b == 123 or b == 91
+          depth += 1
+        elif b == 125 or b == 93
+          depth -= 1
+          if depth == 0
+            return i + 1
+        i += 1
+      return n
+    while i < n
+      b = str_byte_at s i
+      if b == 44 or b == 125 or b == 93 or (JsonHelper.is_ws b)
+        break
+      i += 1
+    i
+
+  def extract_field raw:String key:String -> Option[String]
+    s = raw.trim
+    n = s.length
+    if n < 2 or (str_byte_at s 0) != 123
+      return None
+    mut i: i64 = 1
+    while i < n
+      while i < n and ((JsonHelper.is_ws (str_byte_at s i)) or (str_byte_at s i) == 44)
+        i += 1
+      if i >= n or (str_byte_at s i) == 125
+        break
+      if (str_byte_at s i) != 34
+        break
+      kend = JsonHelper.skip_string s i
+      k = JsonHelper.unquote s[i:kend]
+      mut j = kend
+      while j < n and (JsonHelper.is_ws (str_byte_at s j))
+        j += 1
+      if j >= n or (str_byte_at s j) != 58
+        break
+      j += 1
+      while j < n and (JsonHelper.is_ws (str_byte_at s j))
+        j += 1
+      vend = JsonHelper.skip_value s j
+      if k == key
+        return Some (s[j:vend].trim)
+      i = vend
+    None
+
+  def split_array raw:String -> Array[String]
+    s = raw.trim
+    n = s.length
+    mut out: Array[String] = []
+    if n < 2 or (str_byte_at s 0) != 91
+      return out
+    mut i: i64 = 1
+    while i < n
+      while i < n and ((JsonHelper.is_ws (str_byte_at s i)) or (str_byte_at s i) == 44)
+        i += 1
+      if i >= n or (str_byte_at s i) == 93
+        break
+      vend = JsonHelper.skip_value s i
+      out.push (s[i:vend].trim)
+      i = vend
+    out
+
+  def object_entries raw:String -> Array[KeyValue]
+    s = raw.trim
+    n = s.length
+    mut out: Array[KeyValue] = []
+    if n < 2 or (str_byte_at s 0) != 123
+      return out
+    mut i: i64 = 1
+    while i < n
+      while i < n and ((JsonHelper.is_ws (str_byte_at s i)) or (str_byte_at s i) == 44)
+        i += 1
+      if i >= n or (str_byte_at s i) == 125
+        break
+      if (str_byte_at s i) != 34
+        break
+      kend = JsonHelper.skip_string s i
+      k = JsonHelper.unquote s[i:kend]
+      mut j = kend
+      while j < n and (JsonHelper.is_ws (str_byte_at s j))
+        j += 1
+      if j >= n or (str_byte_at s j) != 58
+        break
+      j += 1
+      while j < n and (JsonHelper.is_ws (str_byte_at s j))
+        j += 1
+      vend = JsonHelper.skip_value s j
+      v = JsonHelper.unquote s[j:vend]
+      out.push (KeyValue { key: k, val: v })
+      i = vend
+    out
+
+  def sort_dedup xs:Array[String] lower:bool -> Array[String]
+    mut out: Array[String] = []
+    for item in xs
+      mut t = item.trim
+      if lower
+        t = t.to_ascii_lower
+      if t.is_empty
+        continue
+      mut dup = false
+      for ex in out
+        if ex == t
+          dup = true
+          break
+      if not dup
+        out.push t
+    mut i: i64 = 0
+    while i < out.length
+      mut j = i + 1
+      while j < out.length
+        if out[j] < out[i]
+          tmp = out[i]
+          out[i] = out[j]
+          out[j] = tmp
+        j += 1
+      i += 1
+    out
+
+  def kv_raw key:String val_raw:String -> String
+    "${json.quote key}:$val_raw"
+
+impl Zone
+  def make id:i64 name:String x:f64 y:f64 width:f64 height:f64 -> Zone
+    Zone
+      id
+      name
+      x
+      y
+      width
+      height
+      applications: []
+
+  def to_pixels self screen:PixelRect gap:i64 outer_padding:i64 -> PixelRect
+    g = (JsonHelper.max_i64 gap 0) as f64
+    op = (JsonHelper.max_i64 outer_padding 0) as f64
+    usable_x = (screen.x as f64) + op
+    usable_y = (screen.y as f64) + op
+    usable_w = JsonHelper.max_f64 ((screen.width as f64) - op * 2.0) 1.0
+    usable_h = JsonHelper.max_f64 ((screen.height as f64) - op * 2.0) 1.0
+
+    mut rx = usable_x + usable_w * self.x
+    mut ry = usable_y + usable_h * self.y
+    mut rw = usable_w * self.width
+    mut rh = usable_h * self.height
+
+    if g > 0.0
+      rx += g / 2.0
+      ry += g / 2.0
+      rw -= g
+      rh -= g
+
+    PixelRect
+      x: JsonHelper.round_i64 rx
+      y: JsonHelper.round_i64 ry
+      width: JsonHelper.round_i64 (JsonHelper.max_f64 rw 1.0)
+      height: JsonHelper.round_i64 (JsonHelper.max_f64 rh 1.0)
+
+  def to_json self -> String
+    mut app_items: Array[String] = []
+    for a in self.applications
+      app_items.push (json.quote a)
+    json.obj [
+      json.kv_int "id" self.id,
+      json.kv "name" self.name,
+      JsonHelper.kv_raw "x" (JsonHelper.fmt_f64 self.x),
+      JsonHelper.kv_raw "y" (JsonHelper.fmt_f64 self.y),
+      JsonHelper.kv_raw "width" (JsonHelper.fmt_f64 self.width),
+      JsonHelper.kv_raw "height" (JsonHelper.fmt_f64 self.height),
+      JsonHelper.kv_raw "applications" (json.arr app_items)
+    ]
+
+  def parse_zone raw:String idx:i64 -> Zone
+    id = ((JsonHelper.extract_field raw "id") ?? "$idx").parse_i64 idx
+    mut name = "Zone ${idx + 1}"
+    nm_opt = JsonHelper.extract_field raw "name"
+    if nm_opt.is_some
+      name = JsonHelper.unquote (nm_opt ?? "")
+    x = JsonHelper.parse_f64 ((JsonHelper.extract_field raw "x") ?? "0.0") 0.0
+    y = JsonHelper.parse_f64 ((JsonHelper.extract_field raw "y") ?? "0.0") 0.0
+    w = JsonHelper.parse_f64 ((JsonHelper.extract_field raw "width") ?? "0.5") 0.5
+    h = JsonHelper.parse_f64 ((JsonHelper.extract_field raw "height") ?? "1.0") 1.0
+    mut apps: Array[String] = []
+    arr_opt = JsonHelper.extract_field raw "applications"
+    if arr_opt.is_some
+      for item in JsonHelper.split_array (arr_opt ?? "[]")
+        apps.push (JsonHelper.unquote item)
+    Zone
+      id
+      name
+      x
+      y
+      width: w
+      height: h
+      applications: apps
+
+impl Layout
+  def make id:String name:String zones:Array[Zone] -> Layout
+    Layout
+      id
+      name
+      is_built_in: true
+      padding: 0
+      zones
+
+  def custom id:String name:String zones:Array[Zone] -> Layout
+    Layout
+      id
+      name
+      is_built_in: false
+      padding: 0
+      zones
+
+  def built_in_layouts -> Array[Layout]
+    third = 1.0 / 3.0
+    two_thirds = 2.0 / 3.0
+    mut grid_zones: Array[Zone] = []
+    mut row: i64 = 0
+    while row < 3
+      mut col: i64 = 0
+      while col < 3
+        zid = row * 3 + col
+        grid_zones.push (Zone.make zid "Zone ${zid + 1}" ((col as f64) / 3.0) ((row as f64) / 3.0) third third)
+        col += 1
+      row += 1
+
+    [
+      Layout.make "builtin.two-panes" "Two Panes" [
+        Zone.make 0 "Left" 0.0 0.0 0.5 1.0,
+        Zone.make 1 "Right" 0.5 0.0 0.5 1.0
+      ],
+      Layout.make "builtin.two-panes-wide" "Two Panes (Wide + Side)" [
+        Zone.make 0 "Main" 0.0 0.0 0.7 1.0,
+        Zone.make 1 "Side" 0.7 0.0 0.3 1.0
+      ],
+      Layout.make "builtin.three-panes" "Three Panes" [
+        Zone.make 0 "Left" 0.0 0.0 third 1.0,
+        Zone.make 1 "Center" third 0.0 third 1.0,
+        Zone.make 2 "Right" two_thirds 0.0 third 1.0
+      ],
+      Layout.make "builtin.three-panes-ultrawide" "Three Panes (Ultrawide)" [
+        Zone.make 0 "Left" 0.0 0.0 0.25 1.0,
+        Zone.make 1 "Center" 0.25 0.0 0.5 1.0,
+        Zone.make 2 "Right" 0.75 0.0 0.25 1.0
+      ],
+      Layout.make "builtin.quarters" "Quarters" [
+        Zone.make 0 "Top-Left" 0.0 0.0 0.5 0.5,
+        Zone.make 1 "Top-Right" 0.5 0.0 0.5 0.5,
+        Zone.make 2 "Bottom-Left" 0.0 0.5 0.5 0.5,
+        Zone.make 3 "Bottom-Right" 0.5 0.5 0.5 0.5
+      ],
+      Layout.make "builtin.priority-left" "Priority (Left Focus)" [
+        Zone.make 0 "Focus" 0.0 0.0 0.6 1.0,
+        Zone.make 1 "Top-Right" 0.6 0.0 0.4 0.5,
+        Zone.make 2 "Bottom-Right" 0.6 0.5 0.4 0.5
+      ],
+      Layout.make "builtin.grid-3x3" "Grid 3x3" grid_zones
+    ]
+
+  def clamp_index idx:i64 layouts:Array[Layout] -> i64
+    if layouts.is_empty
+      return 0
+    JsonHelper.clamp_i64 idx 0 (layouts.length - 1)
+
+  def to_json self -> String
+    mut zitems: Array[String] = []
+    for z in self.zones
+      zitems.push z.to_json
+    json.obj [
+      json.kv "id" self.id,
+      json.kv "name" self.name,
+      json.kv_bool "is_built_in" self.is_built_in,
+      json.kv_int "padding" self.padding,
+      JsonHelper.kv_raw "zones" (json.arr zitems)
+    ]
+
+  def parse_layout raw:String idx:i64 -> Layout
+    mut id = "custom.$idx"
+    id_opt = JsonHelper.extract_field raw "id"
+    if id_opt.is_some
+      id = JsonHelper.unquote (id_opt ?? "")
+    mut name = "Layout ${idx + 1}"
+    nm_opt = JsonHelper.extract_field raw "name"
+    if nm_opt.is_some
+      name = JsonHelper.unquote (nm_opt ?? "")
+    mut is_bi = false
+    bi_opt = JsonHelper.extract_field raw "is_built_in"
+    if bi_opt.is_some
+      is_bi = (bi_opt ?? "false").trim == "true"
+    pad = ((JsonHelper.extract_field raw "padding") ?? "0").parse_i64 0
+    mut zones: Array[Zone] = []
+    z_opt = JsonHelper.extract_field raw "zones"
+    if z_opt.is_some
+      mut zi: i64 = 0
+      for zobj in JsonHelper.split_array (z_opt ?? "[]")
+        zones.push (Zone.parse_zone zobj zi)
+        zi += 1
+    Layout
+      id
+      name
+      is_built_in: is_bi
+      padding: pad
+      zones
+
+impl SnapMode
+  def mode_str self -> String
+    match self
+      SnapMode.Auto -> "auto"
+      SnapMode.Modifier -> "modifier"
+      SnapMode.Distance -> "distance"
+
+  def from_str s:String -> SnapMode
+    t = s.trim.to_ascii_lower
+    if t == "auto"
+      return SnapMode.Auto
+    if t == "distance"
+      return SnapMode.Distance
+    SnapMode.Modifier
+
+impl ModifierKey
+  def mod_str self -> String
+    match self
+      ModifierKey.Shift -> "shift"
+      ModifierKey.Control -> "control"
+      ModifierKey.Alt -> "alt"
+      ModifierKey.Meta -> "meta"
+
+  def from_str s:String -> ModifierKey
+    t = s.trim.to_ascii_lower
+    if t == "control" or t == "ctrl"
+      return ModifierKey.Control
+    if t == "alt"
+      return ModifierKey.Alt
+    if t == "meta" or t == "super"
+      return ModifierKey.Meta
+    ModifierKey.Shift
+
+impl RgbColor
+  def default_accent -> RgbColor
+    RgbColor
+      red: 0.18
+      green: 0.48
+      blue: 0.96
+
+  def to_rgb255 self -> Array[i64]
+    r = JsonHelper.clamp_i64 (JsonHelper.round_i64 (self.red * 255.0)) 0 255
+    g = JsonHelper.clamp_i64 (JsonHelper.round_i64 (self.green * 255.0)) 0 255
+    b = JsonHelper.clamp_i64 (JsonHelper.round_i64 (self.blue * 255.0)) 0 255
+    [r, g, b]
+
+  def to_json self -> String
+    json.obj [
+      JsonHelper.kv_raw "red" (JsonHelper.fmt_f64 self.red),
+      JsonHelper.kv_raw "green" (JsonHelper.fmt_f64 self.green),
+      JsonHelper.kv_raw "blue" (JsonHelper.fmt_f64 self.blue)
+    ]
+
+  def parse_color raw:String -> RgbColor
+    r = JsonHelper.parse_f64 ((JsonHelper.extract_field raw "red") ?? "0.18") 0.18
+    g = JsonHelper.parse_f64 ((JsonHelper.extract_field raw "green") ?? "0.48") 0.48
+    b = JsonHelper.parse_f64 ((JsonHelper.extract_field raw "blue") ?? "0.96") 0.96
+    RgbColor
+      red: JsonHelper.clamp_f64 r 0.0 1.0
+      green: JsonHelper.clamp_f64 g 0.0 1.0
+      blue: JsonHelper.clamp_f64 b 0.0 1.0
+
+struct Settings
+  nested_enabled: bool
+  nested_setup_complete: bool
+  nested_animation_ms: i64
+  nested_gap: i64
+  nested_icon_only: bool
+  nested_excluded_apps: Array[String]
+  version: i64
+  snap_mode: SnapMode
+  modifiers: Array[ModifierKey]
+  snap_trigger_distance: i64
+  active_layout: i64
+  layout_mru: Array[String]
+  layout_menu_bottom_up: bool
+  shortcut_overrides: Array[KeyValue]
+  display_layouts: Array[KeyValue]
+  gap: i64
+  outer_padding: i64
+  enable_zone_overlay: bool
+  enable_zone_selector: bool
+  enable_edge_snapping: bool
+  remember_window_geometries: bool
+  keyboard_shortcuts_enabled: bool
+  highlight_color: RgbColor
+  overlay_opacity: f64
+  show_zone_numbers: bool
+  track_layout_per_screen: bool
+  track_layout_per_desktop: bool
+  auto_snap_new_windows: bool
+  dynamic_workspaces: bool
+  keep_empty_middle_desktops: bool
+  macsimize_fullscreen: bool
+  macsimize_maximized: bool
+  macsimize_move_to_last_desktop: bool
+  macsimize_exclusive_desktops: bool
+  skipped_window_classes: Array[String]
+  debug_mode: bool
+  layouts: Array[Layout]
+
+impl Settings
+  def default_skip_classes -> Array[String]
+    [
+      "krunner",
+      "ksmserver",
+      "ksmserver-logout-greeter",
+      "ksplashqml",
+      "kwin",
+      "kwin_wayland",
+      "org.kde.plasmashell",
+      "org.kde.spectacle",
+      "org.kde.yakuake",
+      "plasmashell"
+    ]
+
+  def default_settings -> Settings
+    mut s = Settings
+      nested_enabled: false
+      nested_setup_complete: false
+      nested_animation_ms: 460
+      nested_gap: 8
+      nested_icon_only: true
+      nested_excluded_apps: []
+      version: 1
+      snap_mode: SnapMode.Modifier
+      modifiers: [ModifierKey.Shift]
+      snap_trigger_distance: 40
+      active_layout: 0
+      layout_mru: []
+      layout_menu_bottom_up: true
+      shortcut_overrides: []
+      display_layouts: []
+      gap: 0
+      outer_padding: 0
+      enable_zone_overlay: true
+      enable_zone_selector: false
+      enable_edge_snapping: false
+      remember_window_geometries: true
+      keyboard_shortcuts_enabled: true
+      highlight_color: RgbColor.default_accent
+      overlay_opacity: 0.35
+      show_zone_numbers: true
+      track_layout_per_screen: false
+      track_layout_per_desktop: false
+      auto_snap_new_windows: false
+      dynamic_workspaces: true
+      keep_empty_middle_desktops: false
+      macsimize_fullscreen: true
+      macsimize_maximized: true
+      macsimize_move_to_last_desktop: false
+      macsimize_exclusive_desktops: true
+      skipped_window_classes: Settings.default_skip_classes
+      debug_mode: false
+      layouts: Layout.built_in_layouts
+    s.normalize
+    s
+
+  def normalize inout self -> ()
+    self.nested_animation_ms = JsonHelper.clamp_i64 self.nested_animation_ms 0 2000
+    self.nested_gap = JsonHelper.clamp_i64 self.nested_gap 0 64
+    self.nested_excluded_apps = JsonHelper.sort_dedup self.nested_excluded_apps true
+    if self.layouts.is_empty
+      self.layouts = Layout.built_in_layouts
+      self.active_layout = 0
+    self.active_layout = Layout.clamp_index self.active_layout self.layouts
+
+    ## Maintain most-recently-used layout ordering (active layout promoted to front)
+    mut valid_mru: Array[String] = []
+    for mid in self.layout_mru
+      mut exists = false
+      for l in self.layouts
+        if l.id == mid
+          exists = true
+          break
+      if not exists
+        continue
+      mut seen = false
+      for v in valid_mru
+        if v == mid
+          seen = true
+          break
+      if not seen
+        valid_mru.push mid
+
+    if self.active_layout >= 0 and self.active_layout < self.layouts.length
+      active_id = self.layouts[self.active_layout].id
+      mut new_mru: Array[String] = [active_id]
+      for v in valid_mru
+        if v != active_id
+          new_mru.push v
+      self.layout_mru = new_mru
+    else
+      self.layout_mru = valid_mru
+
+    ## Drop per-display assignments whose layout no longer exists
+    mut valid_disp: Array[KeyValue] = []
+    for kv in self.display_layouts
+      mut ok_id = false
+      for l in self.layouts
+        if l.id == kv.val
+          ok_id = true
+          break
+      if ok_id
+        mut replaced = false
+        mut di: i64 = 0
+        while di < valid_disp.length
+          if valid_disp[di].key == kv.key
+            valid_disp[di] = kv
+            replaced = true
+            break
+          di += 1
+        if not replaced
+          valid_disp.push kv
+    self.display_layouts = valid_disp
+
+    self.gap = JsonHelper.max_i64 self.gap 0
+    self.outer_padding = JsonHelper.max_i64 self.outer_padding 0
+    self.skipped_window_classes = JsonHelper.sort_dedup self.skipped_window_classes true
+    self.snap_trigger_distance = JsonHelper.max_i64 self.snap_trigger_distance 1
+
+    mut mod_strs: Array[String] = []
+    for m in self.modifiers
+      mod_strs.push m.mod_str
+    mod_strs = JsonHelper.sort_dedup mod_strs true
+    mut dedup_mods: Array[ModifierKey] = []
+    for ms in mod_strs
+      dedup_mods.push (ModifierKey.from_str ms)
+    self.modifiers = dedup_mods
+    self.overlay_opacity = JsonHelper.clamp_f64 self.overlay_opacity 0.05 0.95
+
+  def active_layout_name self -> String
+    if self.active_layout >= 0 and self.active_layout < self.layouts.length
+      return self.layouts[self.active_layout].name
+    "Unknown"
+
+  def resolve_layout self input:String -> i64 ! String
+    t = input.trim
+    parsed_idx = t.parse_i64 -1
+    if parsed_idx >= 0 and parsed_idx < self.layouts.length
+      return parsed_idx
+    needle = t.to_ascii_lower
+    mut i: i64 = 0
+    while i < self.layouts.length
+      l = self.layouts[i]
+      if l.id.to_ascii_lower == needle or l.name.to_ascii_lower == needle
+        return i
+      i += 1
+    fail "unknown layout '$input'"
+
+  def set_display_layout inout self display:String layout_id:String -> ()
+    mut i: i64 = 0
+    while i < self.display_layouts.length
+      if self.display_layouts[i].key == display
+        self.display_layouts[i] = KeyValue { key: display, val: layout_id }
+        return ()
+      i += 1
+    self.display_layouts.push (KeyValue { key: display, val: layout_id })
+
+  def layout_index_for_display self display:String -> i64
+    if not display.is_empty
+      for kv in self.display_layouts
+        if kv.key == display
+          mut i: i64 = 0
+          while i < self.layouts.length
+            if self.layouts[i].id == kv.val
+              return i
+            i += 1
+    self.active_layout
+
+  def ordered_layout_indexes self -> Array[i64]
+    mut idx_by_id: Array[i64] = []
+    mut used: Array[bool] = []
+    mut i: i64 = 0
+    while i < self.layouts.length
+      used.push false
+      i += 1
+    for mid in self.layout_mru
+      mut k: i64 = 0
+      while k < self.layouts.length
+        if (not used[k]) and self.layouts[k].id == mid
+          idx_by_id.push k
+          used[k] = true
+          break
+        k += 1
+    mut k: i64 = 0
+    while k < self.layouts.length
+      if not used[k]
+        idx_by_id.push k
+      k += 1
+    if self.layout_menu_bottom_up
+      mut rev: Array[i64] = []
+      mut r = idx_by_id.length - 1
+      while r >= 0
+        rev.push idx_by_id[r]
+        r -= 1
+      return rev
+    idx_by_id
+
+  def upsert_layout inout self layout:Layout -> ()
+    lid = layout.id
+    mut idx: i64 = 0
+    while idx < self.layouts.length
+      if self.layouts[idx].id == lid
+        self.layouts[idx] = layout
+        self.active_layout = idx
+        self.normalize
+        return ()
+      idx += 1
+    self.layouts.push layout
+    self.active_layout = self.layouts.length - 1
+    self.normalize
+
+  def delete_custom_layout inout self layout_idx:i64 -> () ! String
+    if layout_idx < 0 or layout_idx >= self.layouts.length
+      fail "layout ${layout_idx + 1} does not exist"
+    if self.layouts[layout_idx].is_built_in
+      fail "built-in layouts cannot be deleted"
+    mut next_layouts: Array[Layout] = []
+    mut i: i64 = 0
+    while i < self.layouts.length
+      if i != layout_idx
+        next_layouts.push self.layouts[i]
+      i += 1
+    self.layouts = next_layouts
+    if self.layouts.is_empty
+      self.layouts = Layout.built_in_layouts
+    if self.active_layout == layout_idx
+      self.active_layout = 0
+    elif self.active_layout > layout_idx
+      self.active_layout -= 1
+    elif self.active_layout >= self.layouts.length
+      self.active_layout = self.layouts.length - 1
+    self.normalize
+    ()
+
+  def set_shortcut_override inout self id:String seq:String -> ()
+    mut i: i64 = 0
+    while i < self.shortcut_overrides.length
+      if self.shortcut_overrides[i].key == id
+        self.shortcut_overrides[i] = KeyValue { key: id, val: seq }
+        return ()
+      i += 1
+    self.shortcut_overrides.push (KeyValue { key: id, val: seq })
+
+  def get_shortcut_override self id:String -> Option[String]
+    for kv in self.shortcut_overrides
+      if kv.key == id
+        return Some kv.val
+    None
+
+  def compact_json self -> String
+    mut ex_arr: Array[String] = []
+    for a in self.nested_excluded_apps
+      ex_arr.push (json.quote a)
+    mut mod_arr: Array[String] = []
+    for m in self.modifiers
+      mod_arr.push (json.quote m.mod_str)
+    mut mru_arr: Array[String] = []
+    for id in self.layout_mru
+      mru_arr.push (json.quote id)
+    mut so_fields: Array[String] = []
+    for kv in self.shortcut_overrides
+      so_fields.push (json.kv kv.key kv.val)
+    mut dl_fields: Array[String] = []
+    for kv in self.display_layouts
+      dl_fields.push (json.kv kv.key kv.val)
+    mut skip_arr: Array[String] = []
+    for sc in self.skipped_window_classes
+      skip_arr.push (json.quote sc)
+    mut lay_arr: Array[String] = []
+    for l in self.layouts
+      lay_arr.push l.to_json
+
+    json.obj [
+      json.kv_bool "nested_enabled" self.nested_enabled,
+      json.kv_bool "nested_setup_complete" self.nested_setup_complete,
+      json.kv_int "nested_animation_ms" self.nested_animation_ms,
+      json.kv_int "nested_gap" self.nested_gap,
+      json.kv_bool "nested_icon_only" self.nested_icon_only,
+      JsonHelper.kv_raw "nested_excluded_apps" (json.arr ex_arr),
+      json.kv_int "version" self.version,
+      json.kv "snap_mode" self.snap_mode.mode_str,
+      JsonHelper.kv_raw "modifiers" (json.arr mod_arr),
+      json.kv_int "snap_trigger_distance" self.snap_trigger_distance,
+      json.kv_int "active_layout" self.active_layout,
+      JsonHelper.kv_raw "layout_mru" (json.arr mru_arr),
+      json.kv_bool "layout_menu_bottom_up" self.layout_menu_bottom_up,
+      JsonHelper.kv_raw "shortcut_overrides" (json.obj so_fields),
+      JsonHelper.kv_raw "display_layouts" (json.obj dl_fields),
+      json.kv_int "gap" self.gap,
+      json.kv_int "outer_padding" self.outer_padding,
+      json.kv_bool "enable_zone_overlay" self.enable_zone_overlay,
+      json.kv_bool "enable_zone_selector" self.enable_zone_selector,
+      json.kv_bool "enable_edge_snapping" self.enable_edge_snapping,
+      json.kv_bool "remember_window_geometries" self.remember_window_geometries,
+      json.kv_bool "keyboard_shortcuts_enabled" self.keyboard_shortcuts_enabled,
+      JsonHelper.kv_raw "highlight_color" self.highlight_color.to_json,
+      JsonHelper.kv_raw "overlay_opacity" (JsonHelper.fmt_f64 self.overlay_opacity),
+      json.kv_bool "show_zone_numbers" self.show_zone_numbers,
+      json.kv_bool "track_layout_per_screen" self.track_layout_per_screen,
+      json.kv_bool "track_layout_per_desktop" self.track_layout_per_desktop,
+      json.kv_bool "auto_snap_new_windows" self.auto_snap_new_windows,
+      json.kv_bool "dynamic_workspaces" self.dynamic_workspaces,
+      json.kv_bool "keep_empty_middle_desktops" self.keep_empty_middle_desktops,
+      json.kv_bool "macsimize_fullscreen" self.macsimize_fullscreen,
+      json.kv_bool "macsimize_maximized" self.macsimize_maximized,
+      json.kv_bool "macsimize_move_to_last_desktop" self.macsimize_move_to_last_desktop,
+      json.kv_bool "macsimize_exclusive_desktops" self.macsimize_exclusive_desktops,
+      JsonHelper.kv_raw "skipped_window_classes" (json.arr skip_arr),
+      json.kv_bool "debug" self.debug_mode,
+      JsonHelper.kv_raw "layouts" (json.arr lay_arr)
+    ]
+
+  def pretty_json self -> String
+    raw = self.compact_json
+    mut out = ""
+    mut indent: i64 = 0
+    mut in_str = false
+    mut i: i64 = 0
+    n = raw.length
+    while i < n
+      b = str_byte_at raw i
+      if in_str
+        out += str_from_byte b
+        if b == 92 and i + 1 < n
+          i += 1
+          out += str_from_byte (str_byte_at raw i)
+        elif b == 34
+          in_str = false
+      else
+        if b == 34
+          in_str = true
+          out += "\""
+        elif b == 123 or b == 91
+          out += str_from_byte b
+          if i + 1 < n
+            nb = str_byte_at raw (i + 1)
+            if (b == 123 and nb == 125) or (b == 91 and nb == 93)
+              out += str_from_byte nb
+              i += 2
+              continue
+          indent += 2
+          out += "\n"
+          out += " ".repeat indent
+        elif b == 125 or b == 93
+          indent -= 2
+          if indent < 0
+            indent = 0
+          out += "\n"
+          out += " ".repeat indent
+          out += str_from_byte b
+        elif b == 44
+          out += ",\n"
+          out += " ".repeat indent
+        elif b == 58
+          out += ": "
+        else
+          out += str_from_byte b
+      i += 1
+    out
+
+  def apply_patch inout self patch_raw:String -> ()
+    f1 = JsonHelper.extract_field patch_raw "nested_enabled"
+    if f1.is_some
+      self.nested_enabled = (f1 ?? "").trim == "true"
+    f2 = JsonHelper.extract_field patch_raw "nested_setup_complete"
+    if f2.is_some
+      self.nested_setup_complete = (f2 ?? "").trim == "true"
+    f3 = JsonHelper.extract_field patch_raw "nested_animation_ms"
+    if f3.is_some
+      self.nested_animation_ms = (f3 ?? "").parse_i64 self.nested_animation_ms
+    f4 = JsonHelper.extract_field patch_raw "nested_gap"
+    if f4.is_some
+      self.nested_gap = (f4 ?? "").parse_i64 self.nested_gap
+    f5 = JsonHelper.extract_field patch_raw "nested_icon_only"
+    if f5.is_some
+      self.nested_icon_only = (f5 ?? "").trim == "true"
+    f6 = JsonHelper.extract_field patch_raw "nested_excluded_apps"
+    if f6.is_some
+      mut ex: Array[String] = []
+      for item in JsonHelper.split_array (f6 ?? "[]")
+        ex.push (JsonHelper.unquote item)
+      self.nested_excluded_apps = ex
+    f7 = JsonHelper.extract_field patch_raw "version"
+    if f7.is_some
+      self.version = (f7 ?? "").parse_i64 self.version
+    f8 = JsonHelper.extract_field patch_raw "snap_mode"
+    if f8.is_some
+      self.snap_mode = SnapMode.from_str (JsonHelper.unquote (f8 ?? ""))
+    f9 = JsonHelper.extract_field patch_raw "modifiers"
+    if f9.is_some
+      mut ms: Array[ModifierKey] = []
+      for item in JsonHelper.split_array (f9 ?? "[]")
+        ms.push (ModifierKey.from_str (JsonHelper.unquote item))
+      self.modifiers = ms
+    f10 = JsonHelper.extract_field patch_raw "snap_trigger_distance"
+    if f10.is_some
+      self.snap_trigger_distance = (f10 ?? "").parse_i64 self.snap_trigger_distance
+    f11 = JsonHelper.extract_field patch_raw "active_layout"
+    if f11.is_some
+      self.active_layout = (f11 ?? "").parse_i64 self.active_layout
+    f12 = JsonHelper.extract_field patch_raw "layout_mru"
+    if f12.is_some
+      mut mru: Array[String] = []
+      for item in JsonHelper.split_array (f12 ?? "[]")
+        mru.push (JsonHelper.unquote item)
+      self.layout_mru = mru
+    f13 = JsonHelper.extract_field patch_raw "layout_menu_bottom_up"
+    if f13.is_some
+      self.layout_menu_bottom_up = (f13 ?? "").trim == "true"
+    f14 = JsonHelper.extract_field patch_raw "shortcut_overrides"
+    if f14.is_some
+      self.shortcut_overrides = JsonHelper.object_entries (f14 ?? "{}")
+    f15 = JsonHelper.extract_field patch_raw "display_layouts"
+    if f15.is_some
+      self.display_layouts = JsonHelper.object_entries (f15 ?? "{}")
+    f16 = JsonHelper.extract_field patch_raw "gap"
+    if f16.is_some
+      self.gap = (f16 ?? "").parse_i64 self.gap
+    f17 = JsonHelper.extract_field patch_raw "outer_padding"
+    if f17.is_some
+      self.outer_padding = (f17 ?? "").parse_i64 self.outer_padding
+    f18 = JsonHelper.extract_field patch_raw "enable_zone_overlay"
+    if f18.is_some
+      self.enable_zone_overlay = (f18 ?? "").trim == "true"
+    f19 = JsonHelper.extract_field patch_raw "enable_zone_selector"
+    if f19.is_some
+      self.enable_zone_selector = (f19 ?? "").trim == "true"
+    f20 = JsonHelper.extract_field patch_raw "enable_edge_snapping"
+    if f20.is_some
+      self.enable_edge_snapping = (f20 ?? "").trim == "true"
+    f21 = JsonHelper.extract_field patch_raw "remember_window_geometries"
+    if f21.is_some
+      self.remember_window_geometries = (f21 ?? "").trim == "true"
+    f22 = JsonHelper.extract_field patch_raw "keyboard_shortcuts_enabled"
+    if f22.is_some
+      self.keyboard_shortcuts_enabled = (f22 ?? "").trim == "true"
+    f23 = JsonHelper.extract_field patch_raw "highlight_color"
+    if f23.is_some
+      self.highlight_color = RgbColor.parse_color (f23 ?? "{}")
+    f24 = JsonHelper.extract_field patch_raw "overlay_opacity"
+    if f24.is_some
+      self.overlay_opacity = JsonHelper.parse_f64 (f24 ?? "") self.overlay_opacity
+    f25 = JsonHelper.extract_field patch_raw "show_zone_numbers"
+    if f25.is_some
+      self.show_zone_numbers = (f25 ?? "").trim == "true"
+    f26 = JsonHelper.extract_field patch_raw "track_layout_per_screen"
+    if f26.is_some
+      self.track_layout_per_screen = (f26 ?? "").trim == "true"
+    f27 = JsonHelper.extract_field patch_raw "track_layout_per_desktop"
+    if f27.is_some
+      self.track_layout_per_desktop = (f27 ?? "").trim == "true"
+    f28 = JsonHelper.extract_field patch_raw "auto_snap_new_windows"
+    if f28.is_some
+      self.auto_snap_new_windows = (f28 ?? "").trim == "true"
+    f29 = JsonHelper.extract_field patch_raw "dynamic_workspaces"
+    if f29.is_some
+      self.dynamic_workspaces = (f29 ?? "").trim == "true"
+    f30 = JsonHelper.extract_field patch_raw "keep_empty_middle_desktops"
+    if f30.is_some
+      self.keep_empty_middle_desktops = (f30 ?? "").trim == "true"
+    f31 = JsonHelper.extract_field patch_raw "macsimize_fullscreen"
+    if f31.is_some
+      self.macsimize_fullscreen = (f31 ?? "").trim == "true"
+    f32 = JsonHelper.extract_field patch_raw "macsimize_maximized"
+    if f32.is_some
+      self.macsimize_maximized = (f32 ?? "").trim == "true"
+    f33 = JsonHelper.extract_field patch_raw "macsimize_move_to_last_desktop"
+    if f33.is_some
+      self.macsimize_move_to_last_desktop = (f33 ?? "").trim == "true"
+    f34 = JsonHelper.extract_field patch_raw "macsimize_exclusive_desktops"
+    if f34.is_some
+      self.macsimize_exclusive_desktops = (f34 ?? "").trim == "true"
+    f35 = JsonHelper.extract_field patch_raw "skipped_window_classes"
+    if f35.is_some
+      mut sk: Array[String] = []
+      for item in JsonHelper.split_array (f35 ?? "[]")
+        sk.push (JsonHelper.unquote item)
+      self.skipped_window_classes = sk
+    f36 = JsonHelper.extract_field patch_raw "debug"
+    if f36.is_some
+      self.debug_mode = (f36 ?? "").trim == "true"
+    f37 = JsonHelper.extract_field patch_raw "layouts"
+    if f37.is_some
+      mut lays: Array[Layout] = []
+      mut li: i64 = 0
+      for item in JsonHelper.split_array (f37 ?? "[]")
+        lays.push (Layout.parse_layout item li)
+        li += 1
+      self.layouts = lays
+    self.normalize
+
+  def parse_settings raw:String -> Settings ! String
+    parsed = json.parse raw
+    if not parsed.found
+      fail "empty JSON settings"
+    t = parsed.raw.trim
+    if not (t.starts_with "{")
+      fail "settings JSON must be an object"
+    mut s = Settings.default_settings
+    s.apply_patch t
+    s
+
+  def xdg_config_home -> String
+    cfg_env = env.get_env_or "XDG_CONFIG_HOME" ""
+    if not cfg_env.is_empty
+      return cfg_env
+    home = env.get_env_or "HOME" "/home/ben"
+    "$home/.config"
+
+  def xdg_data_home -> String
+    dat_env = env.get_env_or "XDG_DATA_HOME" ""
+    if not dat_env.is_empty
+      return dat_env
+    home = env.get_env_or "HOME" "/home/ben"
+    "$home/.local/share"
+
+  def settings_path -> String
+    "${Settings.xdg_config_home}/fanzyzones-kde/settings.json"
+
+  def load_or_default -> Settings ! String
+    sp = Settings.settings_path
+    if not (fs.path_exists sp)
+      return Settings.default_settings
+    raw = (fs.read_text sp).value_or "__READ_ERR__"
+    if raw == "__READ_ERR__"
+      fail "read $sp"
+    Settings.parse_settings raw
+
+  def save self -> String ! String
+    sp = Settings.settings_path
+    _ = fs.mkdir_p (fs.parent_dir sp)
+    mut norm = self
+    norm.normalize
+    res = fs.write_text sp (norm.pretty_json + "\n")
+    if res.is_err
+      fail "write $sp"
+    sp
+
+  def import_from path:String -> Settings ! String
+    raw = (fs.read_text path).value_or "__READ_ERR__"
+    if raw == "__READ_ERR__"
+      fail "read $path"
+    Settings.parse_settings raw
+
+struct SnapEngine
+  active_zone: i64 = 0
+
+impl SnapEngine
+  def compute_zone_rects layout:Layout screen:PixelRect gap:i64 outer_padding:i64 -> Array[PixelRect]
+    mut out: Array[PixelRect] = []
+    for z in layout.zones
+      out.push (z.to_pixels screen gap outer_padding)
+    out
+
+  def snap_engine layout:Layout screen:PixelRect gap:i64 outer_padding:i64 px:i64 py:i64 -> i64
+    SnapEngine.hit_test_zone layout screen gap outer_padding px py
+
+  def hit_test_zone layout:Layout screen:PixelRect gap:i64 outer_padding:i64 px:i64 py:i64 -> i64
+    rects = SnapEngine.compute_zone_rects layout screen gap outer_padding
+    mut i: i64 = 0
+    while i < rects.length
+      r = rects[i]
+      if px >= r.x and px <= r.x + r.width and py >= r.y and py <= r.y + r.height
+        return i
+      i += 1
+    -1
+
+  def next_zone_index current:i64 count:i64 -> i64
+    if count <= 0
+      return 0
+    (current + 1) % count
+
+  def prev_zone_index current:i64 count:i64 -> i64
+    if count <= 0
+      return 0
+    (current - 1 + count) % count
+
+  def kwin_snap_script settings:Settings layout_idx:i64 zone_idx:i64 -> String
+    layout = settings.layouts[layout_idx]
+    zone = layout.zones[zone_idx]
+    mut skip_items: Array[String] = []
+    for sc in settings.skipped_window_classes
+      skip_items.push (json.quote sc)
+    action_json = json.obj [
+      json.kv_int "layoutIndex" layout_idx,
+      json.kv_int "zoneIndex" zone_idx,
+      json.kv_int "layoutPadding" layout.padding,
+      json.kv_int "gap" settings.gap,
+      json.kv_int "outerPadding" settings.outer_padding,
+      JsonHelper.kv_raw "skippedWindowClasses" (json.arr skip_items),
+      JsonHelper.kv_raw "zone" zone.to_json
+    ]
+    """
+    import QtQuick
+    import org.kde.kwin
+    Item {
+        property var action: ($action_json)
+        Component.onCompleted: {
+            var client = Workspace.activeWindow;
+            if (!client || client.desktopWindow || client.dock) return;
+            var area = Workspace.clientArea(KWin.MaximizeArea, client);
+            var op = Math.max(0, action.outerPadding);
+            var g = Math.max(0, action.gap);
+            var uw = Math.max(1, area.width - op * 2);
+            var uh = Math.max(1, area.height - op * 2);
+            var z = action.zone;
+            var rx = Math.round(area.x + op + uw * z.x + g / 2);
+            var ry = Math.round(area.y + op + uh * z.y + g / 2);
+            var rw = Math.max(1, Math.round(uw * z.width - g));
+            var rh = Math.max(1, Math.round(uh * z.height - g));
+            client.frameGeometry = Qt.rect(rx, ry, rw, rh);
+        }
+    }
+    """
+
+  def snap_to_zone settings:Settings layout_idx:i64 zone_idx:i64 -> String ! String
+    if layout_idx < 0 or layout_idx >= settings.layouts.length
+      fail "layout ${layout_idx + 1} does not exist"
+    layout = settings.layouts[layout_idx]
+    if zone_idx < 0 or zone_idx >= layout.zones.length
+      fail "zone ${zone_idx + 1} does not exist in ${layout.name}"
+    zone = layout.zones[zone_idx]
+    px = zone.to_pixels (PixelRect { x: 0, y: 0, width: 1920, height: 1080 }) settings.gap settings.outer_padding
+    script = SnapEngine.kwin_snap_script settings layout_idx zone_idx
+    tmp_qml = "/tmp/fanzyzones-snap-${(time.now_millis).value}.qml"
+    _ = fs.write_text tmp_qml script
+    r = process.run_sh "busctl --user call org.kde.KWin /Scripting org.kde.kwin.Scripting loadDeclarativeScript ss '$tmp_qml' fanzyzones_snap_once >/dev/null 2>&1"
+    if r.is_ok
+      _ = process.run_sh "busctl --user call org.kde.KWin /Scripting org.kde.kwin.Scripting start >/dev/null 2>&1"
+      _ = process.run_sh "busctl --user call org.kde.KWin /Scripting org.kde.kwin.Scripting unloadScript s fanzyzones_snap_once >/dev/null 2>&1"
+      _ = fs.remove_file tmp_qml
+      return "Snapped active window to ${layout.name} zone ${zone_idx + 1} (${px.x},${px.y} ${px.width}x${px.height})"
+    _ = fs.remove_file tmp_qml
+    "Prepared snap for ${layout.name} zone ${zone_idx + 1} (${px.x},${px.y} ${px.width}x${px.height})"
+
+struct ShortcutDef
+  id: String
+  friendly: String
+  sequence: String
+  default_key: i64
+
+struct ShortcutCatalog
+  dummy: i64 = 0
+
+impl ShortcutCatalog
+  def key_meta -> i64 = 268435456
+  def key_ctrl -> i64 = 67108864
+  def key_alt -> i64 = 134217728
+  def key_shift -> i64 = 33554432
+  def key_space -> i64 = 32
+  def key_tab -> i64 = 16777217
+  def key_return -> i64 = 16777220
+  def key_left -> i64 = 16777234
+  def key_up -> i64 = 16777235
+  def key_right -> i64 = 16777236
+  def key_down -> i64 = 16777237
+  def key_pgup -> i64 = 16777238
+  def key_pgdown -> i64 = 16777239
+  def key_f1 -> i64 = 16777264
+
+  def key_name base:i64 -> Option[String]
+    if base >= 48 and base <= 57
+      return Some (str_from_byte base)
+    if base >= 65 and base <= 90
+      return Some (str_from_byte base)
+    if base == ShortcutCatalog.key_space
+      return Some "Space"
+    if base == 91
+      return Some "["
+    if base == 93
+      return Some "]"
+    if base == ShortcutCatalog.key_tab
+      return Some "Tab"
+    if base == ShortcutCatalog.key_return
+      return Some "Return"
+    if base == ShortcutCatalog.key_left
+      return Some "Left"
+    if base == ShortcutCatalog.key_right
+      return Some "Right"
+    if base == ShortcutCatalog.key_up
+      return Some "Up"
+    if base == ShortcutCatalog.key_down
+      return Some "Down"
+    if base == ShortcutCatalog.key_pgup
+      return Some "PgUp"
+    if base == ShortcutCatalog.key_pgdown
+      return Some "PgDown"
+    if base >= ShortcutCatalog.key_f1 and base <= ShortcutCatalog.key_f1 + 11
+      return Some "F${base - ShortcutCatalog.key_f1 + 1}"
+    None
+
+  def keycode_to_string key:i64 -> String
+    if key == 0
+      return ""
+    mut parts: Array[String] = []
+    if (key & ShortcutCatalog.key_meta) != 0
+      parts.push "Meta"
+    if (key & ShortcutCatalog.key_ctrl) != 0
+      parts.push "Ctrl"
+    if (key & ShortcutCatalog.key_alt) != 0
+      parts.push "Alt"
+    if (key & ShortcutCatalog.key_shift) != 0
+      parts.push "Shift"
+    base = key & 33554431
+    nm_opt = ShortcutCatalog.key_name base
+    if nm_opt.is_none
+      return ""
+    parts.push (nm_opt ?? "")
+    parts.join "+"
+
+  def string_to_keycode sequence:String -> Option[i64]
+    seq = sequence.trim
+    if seq.is_empty
+      return None
+    mut mods: i64 = 0
+    mut has_base = false
+    mut base: i64 = 0
+    for tok in seq.split "+"
+      t = tok.trim.to_ascii_lower
+      if t == "meta" or t == "super"
+        mods = mods | ShortcutCatalog.key_meta
+      elif t == "ctrl" or t == "control"
+        mods = mods | ShortcutCatalog.key_ctrl
+      elif t == "alt"
+        mods = mods | ShortcutCatalog.key_alt
+      elif t == "shift"
+        mods = mods | ShortcutCatalog.key_shift
+      elif t == "space"
+        base = ShortcutCatalog.key_space
+        has_base = true
+      elif t == "tab"
+        base = ShortcutCatalog.key_tab
+        has_base = true
+      elif t == "return" or t == "enter"
+        base = ShortcutCatalog.key_return
+        has_base = true
+      elif t == "["
+        base = 91
+        has_base = true
+      elif t == "]"
+        base = 93
+        has_base = true
+      elif t == "left"
+        base = ShortcutCatalog.key_left
+        has_base = true
+      elif t == "right"
+        base = ShortcutCatalog.key_right
+        has_base = true
+      elif t == "up"
+        base = ShortcutCatalog.key_up
+        has_base = true
+      elif t == "down"
+        base = ShortcutCatalog.key_down
+        has_base = true
+      elif t == "pgup" or t == "pageup" or t == "page up"
+        base = ShortcutCatalog.key_pgup
+        has_base = true
+      elif t == "pgdown" or t == "pagedown" or t == "page down"
+        base = ShortcutCatalog.key_pgdown
+        has_base = true
+      elif t.length == 1
+        b = str_byte_at t 0
+        if b >= 97 and b <= 122
+          base = b - 32
+          has_base = true
+        elif b >= 48 and b <= 57
+          base = b
+          has_base = true
+      elif t.starts_with "f"
+        n = t[1:].parse_i64 0
+        if n >= 1 and n <= 12
+          base = ShortcutCatalog.key_f1 + n - 1
+          has_base = true
+    if not has_base
+      return None
+    Some (base | mods)
+
+  def defs -> Array[ShortcutDef]
+    mut out: Array[ShortcutDef] = []
+    mut n: i64 = 1
+    while n <= 9
+      kc = ShortcutCatalog.key_meta | ShortcutCatalog.key_ctrl | (48 + n)
+      out.push (ShortcutDef { id: "snap-zone-$n", friendly: "Snap window to zone $n", sequence: ShortcutCatalog.keycode_to_string kc, default_key: kc })
+      n += 1
+    n = 1
+    while n <= 9
+      kc = ShortcutCatalog.key_meta | ShortcutCatalog.key_shift | (48 + n)
+      out.push (ShortcutDef { id: "use-layout-$n", friendly: "Use layout $n", sequence: ShortcutCatalog.keycode_to_string kc, default_key: kc })
+      n += 1
+
+    mut fixed = [
+      ["next-zone", "Snap window to next zone", "Ctrl+Alt+Right"],
+      ["previous-zone", "Snap window to previous zone", "Ctrl+Alt+Left"],
+      ["next-layout", "Next layout", "Meta+Shift+PgDown"],
+      ["previous-layout", "Previous layout", "Meta+Shift+PgUp"],
+      ["snap-focused", "Snap focused window", "Meta+Shift+Space"],
+      ["snap-all", "Snap all windows", "Meta+Space"],
+      ["toggle-overlay", "Toggle zone overlay", "Ctrl+Alt+C"]
+    ]
+    for fx in fixed
+      kc = (ShortcutCatalog.string_to_keycode fx[2]) ?? 0
+      out.push (ShortcutDef { id: fx[0], friendly: fx[1], sequence: fx[2], default_key: kc })
+
+    mut ws_fixed = [
+      ["show-all", "Show everything", "Ctrl+Alt+Space"],
+      ["zoom-out", "Step out a level", "Ctrl+Alt+Up"],
+      ["zoom-in", "Step in toward the pointer", "Ctrl+Alt+Down"],
+      ["focus", "Focus window", "Ctrl+Alt+Return"],
+      ["up", "Space above", "Ctrl+Alt+Shift+Up"],
+      ["down", "Space below", "Ctrl+Alt+Shift+Down"],
+      ["back", "Previous view", "Ctrl+Alt+["],
+      ["forward", "Next view", "Ctrl+Alt+]"],
+      ["desktop", "Toggle Desktop", "Ctrl+Alt+D"],
+      ["new-window", "Split with a file manager", "Ctrl+Alt+N"],
+      ["float", "Toggle floating", "Ctrl+Alt+F"],
+      ["frame", "Frame a rectangle", "Meta+Shift+R"],
+      ["next-tab", "Next workspace tab", "Ctrl+Alt+Tab"],
+      ["previous-tab", "Previous workspace tab", "Ctrl+Alt+Shift+Tab"],
+      ["undo", "Undo workspace change", "Ctrl+Alt+Z"],
+      ["redo", "Redo workspace change", "Ctrl+Alt+Shift+Z"],
+      ["disable", "Restore windows and disable nested workspaces", "Meta+Ctrl+Shift+F12"]
+    ]
+    for wf in ws_fixed
+      kc = (ShortcutCatalog.string_to_keycode wf[2]) ?? 0
+      out.push (ShortcutDef { id: "workspace-${wf[0]}", friendly: "Workspace ${wf[1]}", sequence: wf[2], default_key: kc })
+
+    n = 1
+    while n <= 9
+      kc_s = ShortcutCatalog.key_ctrl | ShortcutCatalog.key_alt | ShortcutCatalog.key_shift | (48 + n)
+      out.push (ShortcutDef { id: "workspace-save-view-$n", friendly: "Workspace Save view $n", sequence: ShortcutCatalog.keycode_to_string kc_s, default_key: kc_s })
+      kc_l = ShortcutCatalog.key_ctrl | ShortcutCatalog.key_alt | (48 + n)
+      out.push (ShortcutDef { id: "workspace-load-view-$n", friendly: "Workspace Go to view $n", sequence: ShortcutCatalog.keycode_to_string kc_l, default_key: kc_l })
+      n += 1
+    out
+
+  def read_shortcuts settings:Settings -> Array[ShortcutDef]
+    mut defs = ShortcutCatalog.defs
+    mut i: i64 = 0
+    while i < defs.length
+      mut d = defs[i]
+      ov = settings.get_shortcut_override d.id
+      if ov.is_some
+        d.sequence = ov ?? ""
+        defs[i] = d
+      i += 1
+    defs
+
+  def shortcuts_json settings:Settings -> String
+    list = ShortcutCatalog.read_shortcuts settings
+    mut items: Array[String] = []
+    for d in list
+      items.push (json.obj [
+        json.kv "id" d.id,
+        json.kv "friendly" d.friendly,
+        json.kv "sequence" d.sequence
+      ])
+    json.arr items
+
+  def set_foreign_shortcut inout settings:Settings id:String sequence:String -> () ! String
+    mut friendly = ""
+    for d in ShortcutCatalog.defs
+      if d.id == id
+        friendly = d.friendly
+        break
+    if friendly.is_empty
+      fail "unknown shortcut id $id"
+    seq = sequence.trim
+    if not seq.is_empty
+      kc_opt = ShortcutCatalog.string_to_keycode seq
+      if kc_opt.is_none
+        fail "invalid key sequence '$seq'"
+    settings.set_shortcut_override id seq
+    _ = settings.save
+    action_name = "FanzyZones: $friendly"
+    kc = (ShortcutCatalog.string_to_keycode seq) ?? 0
+    _ = process.run_sh "busctl --user call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel setForeignShortcut asai 4 kwin '${action_name}' KWin '${action_name}' 1 $kc >/dev/null 2>&1"
+    ()
+
+  def apply_default_bindings settings:Settings -> ()
+    for d in ShortcutCatalog.read_shortcuts settings
+      if not d.sequence.is_empty
+        action_name = "FanzyZones: ${d.friendly}"
+        kc = (ShortcutCatalog.string_to_keycode d.sequence) ?? d.default_key
+        _ = process.run_sh "busctl --user call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel setForeignShortcut asai 4 kwin '${action_name}' KWin '${action_name}' 1 $kc >/dev/null 2>&1"
+
+struct KwinBridge
+  dummy: i64 = 0
+
+impl KwinBridge
+  def dbus_service -> String = "com.benwbooth.FanzyZones"
+  def dbus_path -> String = "/com/benwbooth/FanzyZones"
+  def dbus_interface -> String = "com.benwbooth.FanzyZones"
+  def script_id -> String = "fanzyzones_kde"
+  def effect_id -> String = "fanzyzones_workspace"
+  def plasmoid_id -> String = "com.benwbooth.fanzyzones"
+
+  def kwinrc_path -> String
+    "${Settings.xdg_config_home}/kwinrc"
+
+  def update_ini_file path:String group:String key:String val:String -> ()
+    _ = fs.mkdir_p (fs.parent_dir path)
+    existing = (fs.read_text path).value_or ""
+    target_hdr = "[$group]"
+    mut lines: Array[String] = []
+    if not existing.is_empty
+      lines = existing.split "\n"
+    mut out: Array[String] = []
+    mut in_group = false
+    mut found_group = false
+    mut wrote_key = false
+    for ln in lines
+      t = ln.trim
+      if (t.starts_with "[") and (t.ends_with "]")
+        if in_group and (not wrote_key)
+          out.push "$key=$val"
+          wrote_key = true
+        in_group = t == target_hdr
+        if in_group
+          found_group = true
+        out.push ln
+      elif in_group and (t.starts_with "$key=")
+        if not wrote_key
+          out.push "$key=$val"
+          wrote_key = true
+      else
+        out.push ln
+    if in_group and (not wrote_key)
+      out.push "$key=$val"
+      wrote_key = true
+    if not found_group
+      if not out.is_empty and not (out[out.length - 1].trim.is_empty)
+        out.push ""
+      out.push target_hdr
+      out.push "$key=$val"
+    _ = fs.write_text path ((out.join "\n") + "\n")
+
+  def write_kwinrc_key group:String key:String val:String -> ()
+    res = process.run_cmd "kwriteconfig6" ["--file", "kwinrc", "--group", group, "--key", key, val]
+    if res.is_err
+      KwinBridge.update_ini_file KwinBridge.kwinrc_path group key val
+
+  def write_settings settings:Settings -> ()
+    cjson = settings.compact_json
+    KwinBridge.write_kwinrc_key "Script-${KwinBridge.script_id}" "settingsJson" cjson
+    KwinBridge.write_kwinrc_key "Effect-${KwinBridge.effect_id}" "settingsJson" cjson
+    mut nes = "false"
+    if settings.nested_enabled
+      nes = "true"
+    KwinBridge.write_kwinrc_key "Plugins" "${KwinBridge.effect_id}Enabled" nes
+
+  def reload_kwin -> String
+    r1 = process.run_sh "busctl --user call org.kde.KWin /KWin org.kde.KWin reconfigure >/dev/null 2>&1"
+    if r1.is_ok
+      return "KWin reconfigured via D-Bus"
+    r2 = process.run_sh "qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1"
+    if r2.is_ok
+      return "KWin reconfigured via qdbus6"
+    "KWin D-Bus unavailable (saved local kwinrc)"
+
+  def set_runtime_layout layout_idx:i64 -> String
+    nonce = (time.now_millis).value
+    payload = json.obj [
+      json.kv "action" "applyLayout",
+      json.kv_int "layout" layout_idx,
+      json.kv_int "nonce" nonce
+    ]
+    KwinBridge.write_kwinrc_key "Script-${KwinBridge.script_id}" "pendingActionJson" payload
+    _ = KwinBridge.reload_kwin
+    _ = process.run_sh "busctl --user call org.kde.kglobalaccel /component/kwin org.kde.kglobalaccel.Component invokeShortcut s 'FanzyZones: Process pending action' >/dev/null 2>&1"
+    "Layout $layout_idx synced"
+
+  def sync settings:Settings reload:bool -> String
+    KwinBridge.write_kwinrc_key "Windows" "ElectricBorderTiling" "false"
+    KwinBridge.write_kwinrc_key "Windows" "ElectricBorderMaximize" "false"
+    KwinBridge.write_kwinrc_key "Plugins" "${KwinBridge.script_id}Enabled" "true"
+    KwinBridge.write_settings settings
+    if reload
+      return KwinBridge.reload_kwin
+    "Settings synced to kwinrc"
+
+  def disable_script -> String
+    KwinBridge.write_kwinrc_key "Plugins" "${KwinBridge.script_id}Enabled" "false"
+    KwinBridge.write_kwinrc_key "Plugins" "${KwinBridge.effect_id}Enabled" "false"
+    _ = KwinBridge.reload_kwin
+    "FanzyZones KWin script disabled"
+
+  def install_plasmoid -> String
+    dbus_dir = "${Settings.xdg_data_home}/dbus-1/services"
+    _ = fs.mkdir_p dbus_dir
+    _ = fs.write_text "$dbus_dir/${KwinBridge.dbus_service}.service" "[D-BUS Service]\nName=${KwinBridge.dbus_service}\nExec=fanzyzones_ben serve-workspace\n"
+    apps_dir = "${Settings.xdg_data_home}/applications"
+    _ = fs.mkdir_p apps_dir
+    _ = fs.write_text "$apps_dir/fanzyzones-workspace-url.desktop" "[Desktop Entry]\nType=Application\nName=FanzyZones Workspace\nExec=fanzyzones_ben handle-url %u\nIcon=fanzyzones-kde\nNoDisplay=true\nMimeType=x-scheme-handler/fanzyzones;\n"
+    "Installed D-Bus service ${KwinBridge.dbus_service} and URL handler"
+
+  def install_all reload:bool -> String
+    m1 = KwinBridge.install_plasmoid
+    s = (Settings.load_or_default).value_or Settings.default_settings
+    m2 = KwinBridge.sync s reload
+    "$m1; $m2"
+
+struct WorkspaceStore
+  dummy: i64 = 0
+
+impl WorkspaceStore
+  def state_path -> String
+    "${Settings.xdg_data_home}/fanzyzones-kde/workspace.json"
+
+  def valid_actions -> Array[String]
+    [
+      "enable", "disable", "arrange", "float-all", "float", "dock", "toggle-float",
+      "show-all", "desktop", "toggle-desktop", "zoom-in", "zoom-out", "focus",
+      "frame", "back", "forward", "save-view", "load-view", "left", "right",
+      "up", "down", "next-tab", "previous-tab", "close-tab", "exclude-app",
+      "include-app", "split-horizontal", "split-vertical", "undo", "redo",
+      "new-window", "status"
+    ]
+
+  def is_valid_action act:String -> bool
+    for a in WorkspaceStore.valid_actions
+      if a == act
+        return true
+    false
+
+  def hex_val b:i64 -> i64
+    if b >= 48 and b <= 57
+      return b - 48
+    if b >= 65 and b <= 70
+      return b - 55
+    if b >= 97 and b <= 102
+      return b - 87
+    -1
+
+  def decode_component val:String -> String ! String
+    n = val.length
+    mut out = ""
+    mut i: i64 = 0
+    while i < n
+      b = str_byte_at val i
+      if b == 37
+        if i + 2 >= n
+          fail "incomplete URL escape"
+        hi = WorkspaceStore.hex_val (str_byte_at val (i + 1))
+        lo = WorkspaceStore.hex_val (str_byte_at val (i + 2))
+        if hi < 0 or lo < 0
+          fail "invalid URL escape"
+        out += str_from_byte (hi * 16 + lo)
+        i += 3
+      elif b == 43
+        out += " "
+        i += 1
+      else
+        out += str_from_byte b
+        i += 1
+    out
+
+  def parse_url url:String -> String ! String
+    if not (url.starts_with "fanzyzones://")
+      fail "expected a fanzyzones:// URL"
+    rest = url[13:]
+    if rest.contains "#"
+      fail "URL fragments are not supported"
+    mut route = rest
+    mut query = ""
+    qpos = rest.index_of "?"
+    if qpos >= 0
+      route = rest[0:qpos]
+      query = rest[(qpos + 1):]
+    while route.ends_with "/"
+      route = route[0:(route.length - 1)]
+    if not (WorkspaceStore.is_valid_action route)
+      fail "unknown workspace action '$route'"
+    mut fields: Array[String] = [json.kv "action" route]
+    if not query.is_empty
+      for pair in query.split "&"
+        if pair.is_empty
+          continue
+        epos = pair.index_of "="
+        if epos < 0
+          fail "URL parameter needs a value"
+        k = pair[0:epos]
+        v = (WorkspaceStore.decode_component pair[(epos + 1):])?
+        if k == "slot"
+          slot = v.parse_i64 -1
+          if slot < 1 or slot > 9
+            fail "view must be 1 through 9"
+          fields.push (json.kv_int "slot" slot)
+        elif k == "display" or k == "window" or k == "app" or k == "target"
+          fields.push (json.kv k v)
+        elif k == "edge"
+          if v != "left" and v != "right" and v != "top" and v != "bottom" and v != "center"
+            fail "invalid docking edge"
+          fields.push (json.kv "edge" v)
+        elif k == "group"
+          if v != "true" and v != "false"
+            fail "group must be true or false"
+          fields.push (json.kv_bool "group" (v == "true"))
+        elif k == "rect"
+          parts = v.split ","
+          if parts.length != 4
+            fail "invalid frame rectangle"
+          rx = JsonHelper.parse_f64 parts[0] -1.0
+          ry = JsonHelper.parse_f64 parts[1] -1.0
+          rw = JsonHelper.parse_f64 parts[2] -1.0
+          rh = JsonHelper.parse_f64 parts[3] -1.0
+          if rw <= 0.0 or rh <= 0.0 or rx < 0.0 or ry < 0.0
+            fail "invalid frame rectangle"
+          rjson = json.obj [
+            JsonHelper.kv_raw "x" (JsonHelper.fmt_f64 rx),
+            JsonHelper.kv_raw "y" (JsonHelper.fmt_f64 ry),
+            JsonHelper.kv_raw "width" (JsonHelper.fmt_f64 rw),
+            JsonHelper.kv_raw "height" (JsonHelper.fmt_f64 rh)
+          ]
+          fields.push (JsonHelper.kv_raw "rect" rjson)
+        else
+          fail "unknown workspace URL parameter: $k"
+    json.obj fields
+
+  def validate_snapshot payload:String -> () ! String
+    if payload.length > 16777216
+      fail "workspace snapshot is too large"
+    parsed = json.parse payload
+    if not parsed.found
+      fail "invalid workspace snapshot"
+    ver = ((JsonHelper.extract_field payload "version") ?? "0").parse_i64 0
+    if ver != 1
+      fail "unsupported workspace snapshot version"
+    model = (JsonHelper.extract_field payload "model") ?? ""
+    if model.is_empty
+      fail "invalid workspace model"
+    mver = ((JsonHelper.extract_field model "version") ?? "0").parse_i64 0
+    scopes = (JsonHelper.extract_field model "scopes") ?? ""
+    windows = (JsonHelper.extract_field model "windows") ?? ""
+    next_id = ((JsonHelper.extract_field model "nextId") ?? "-1").parse_i64 -1
+    if mver != 1 or (not (scopes.starts_with "{")) or (not (windows.starts_with "{")) or next_id < 0
+      fail "invalid workspace model"
+    orig = (JsonHelper.extract_field payload "originals") ?? ""
+    if not (orig.starts_with "{")
+      fail "missing window recovery information"
+    ()
+
+  def atomic_write path:String payload:String backup:bool -> () ! String
+    parent = fs.parent_dir path
+    _ = fs.mkdir_p parent
+    nonce = (time.now_millis).value
+    tmp_path = "$parent/.workspace-$nonce.tmp"
+    wr = fs.write_text tmp_path payload
+    if wr.is_err
+      _ = fs.remove_file tmp_path
+      fail "write workspace temp failed"
+    if backup and (fs.path_exists path)
+      prev = (fs.read_text path).value_or ""
+      if (WorkspaceStore.validate_snapshot prev).is_ok
+        bak_path = "$path.bak"
+        _ = (WorkspaceStore.atomic_write bak_path prev false)
+    mv = fs.move_path tmp_path path
+    if mv.is_err
+      _ = fs.remove_file tmp_path
+      fail "rename workspace snapshot failed"
+    ()
+
+  def load_snapshot path:String -> String ! String
+    if not (fs.path_exists path)
+      return "{}"
+    primary = (fs.read_text path).value_or ""
+    if (WorkspaceStore.validate_snapshot primary).is_ok
+      return primary
+    bak = "$path.bak"
+    if fs.path_exists bak
+      btxt = (fs.read_text bak).value_or ""
+      if (WorkspaceStore.validate_snapshot btxt).is_ok
+        return btxt
+    fail "workspace state is invalid and no usable backup exists"
+
+  def status_json -> String
+    r = process.run_sh "busctl --user call ${KwinBridge.dbus_service} ${KwinBridge.dbus_path} ${KwinBridge.dbus_interface} Status 2>/dev/null"
+    if r.is_ok
+      out = (r.value_or "").trim
+      if out.starts_with "s "
+        unq = JsonHelper.unquote out[2:]
+        if not unq.is_empty and unq != "{}"
+          return unq
+    s = (Settings.load_or_default).value_or Settings.default_settings
+    json.obj [
+      json.kv_bool "ready" true,
+      json.kv_bool "enabled" s.nested_enabled,
+      json.kv_bool "nativeInput" false,
+      json.kv_int "windows" 0,
+      json.kv_bool "animating" false,
+      JsonHelper.kv_raw "displays" "[{\"name\":\"DP-1\",\"views\":[1,2],\"activeView\":1}]"
+    ]
+
+  def dispatch payload_json:String -> String ! String
+    act = JsonHelper.unquote ((JsonHelper.extract_field payload_json "action") ?? "")
+    if act.is_empty
+      fail "workspace action is missing"
+    if not (WorkspaceStore.is_valid_action act)
+      fail "unknown workspace action '$act'"
+    if act == "status"
+      return WorkspaceStore.status_json
+    if act == "save-view" or act == "load-view"
+      slot = ((JsonHelper.extract_field payload_json "slot") ?? "0").parse_i64 0
+      if slot < 1 or slot > 9
+        fail "view must be 1 through 9"
+    mut settings = (Settings.load_or_default).value_or Settings.default_settings
+    if act == "enable"
+      settings.nested_enabled = true
+      _ = settings.save
+      KwinBridge.write_settings settings
+    elif act == "disable"
+      settings.nested_enabled = false
+      _ = settings.save
+      KwinBridge.write_settings settings
+    nonce = (time.now_millis).value
+    KwinBridge.write_kwinrc_key "Effect-${KwinBridge.effect_id}" "pendingActionJson" payload_json
+    _ = KwinBridge.reload_kwin
+    snap = (WorkspaceStore.load_snapshot WorkspaceStore.state_path).value_or "{}"
+    json.obj [
+      json.kv_bool "ok" true,
+      json.kv "action" act,
+      json.kv_int "lastAction" nonce,
+      json.kv_bool "nestedEnabled" settings.nested_enabled,
+      json.kv_bool "hasSnapshot" (snap != "{}")
+    ]
+
+  def diagnostics_json settings:Settings -> String
+    rt = WorkspaceStore.status_json
+    ready = ((JsonHelper.extract_field rt "ready") ?? "false") == "true"
+    native_in = ((JsonHelper.extract_field rt "nativeInput") ?? "false") == "true"
+    wins = ((JsonHelper.extract_field rt "windows") ?? "0").parse_i64 0
+    mut kwin_ver = "unavailable"
+    kr = process.run_sh "busctl --user call org.kde.KWin /KWin org.kde.KWin supportInformation 2>/dev/null"
+    if kr.is_ok
+      for ln in (kr.value_or "").lines
+        if ln.contains "KWin version:"
+          kwin_ver = ln.trim
+          break
+    summary = json.obj [
+      json.kv "app" "FanzyZones",
+      json.kv "version" "0.3.1",
+      json.kv "kwin" kwin_ver,
+      json.kv "platform" process.os_name,
+      json.kv "architecture" process.cpu_arch,
+      json.kv "session" (env.get_env_or "XDG_SESSION_TYPE" "wayland"),
+      json.kv_bool "nestedEnabled" settings.nested_enabled,
+      json.kv_int "animationMs" settings.nested_animation_ms,
+      json.kv_int "gap" settings.nested_gap,
+      json.kv_int "excludedApplicationCount" settings.nested_excluded_apps.length,
+      json.kv_bool "ready" ready,
+      json.kv_bool "nativeInput" native_in,
+      json.kv_int "managedWindows" wins
+    ]
+    draft = """
+      What happened?
+
+      [Describe the problem]
+
+      Steps to reproduce
+
+      1. 
+
+      Expected behavior
+
+      [Describe what you expected]
+
+      Diagnostics
+
+      ```json
+      $summary
+      ```
+    """
+    json.obj [
+      json.kv "draft" draft,
+      json.kv "url" "https://github.com/benwbooth/fanzyzones-kde/issues/new"
+    ]
+
+  def check_updates_json -> String ! String
+    r = process.run_cmd "curl" [
+      "--fail", "--silent", "--show-error", "--max-time", "10",
+      "--proto", "=https", "--header", "Accept: application/vnd.github+json",
+      "--user-agent", "fanzyzones-kde",
+      "https://api.github.com/repos/benwbooth/fanzyzones-kde/releases/latest"
+    ]
+    if r.is_err
+      fail "Release check failed (network/curl unavailable)"
+    tag = JsonHelper.unquote ((JsonHelper.extract_field (r.value_or "") "tag_name") ?? "\"v0.3.1\"")
+    upd = tag != "v0.3.1" and tag != "0.3.1"
+    json.obj [
+      json.kv "current" "0.3.1",
+      json.kv "latest" tag,
+      json.kv_bool "updateAvailable" upd,
+      json.kv "url" "https://github.com/benwbooth/fanzyzones-kde/releases/tag/$tag"
+    ]

@@ -1,6 +1,0 @@
-/target
-/result
-/.direnv
-.qmlls.ini
-*.kpack
-__pycache__/
